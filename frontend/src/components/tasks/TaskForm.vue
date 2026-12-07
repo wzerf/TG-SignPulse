@@ -14,7 +14,7 @@ import type { TargetChatDraft } from './TaskFormTargetSection.vue'
 import { useI18n } from '../../composables/useI18n'
 import { useToast } from '../../composables/useToast'
 import type { TaskActionItem, RawTaskAction } from '../../lib/types'
-import { getErrorCode, getLocalizedErrorMessage } from '../../lib/types'
+import { ALL_CHATS_CHAT_ID, getErrorCode, getLocalizedErrorMessage } from '../../lib/types'
 import { notifyApiError } from '../../lib/notify'
 import { parseActions as parseActionsUtil, parseStepsToActions, nextActionId } from '../../lib/task-form-utils'
 import { buildTaskFormPayload, buildTaskMetadataPatch, buildTargetFlowPatch, taskTargetKey } from '../../lib/task-form-payload'
@@ -110,6 +110,25 @@ const messageThreadId = computed({
 const senderFilter = computed({
   get: () => activeChat.value?.senderFilter ?? '',
   set: (v: string) => { if (activeChat.value) activeChat.value.senderFilter = v },
+})
+// 「所有会话」只属于关键词监听模式；切回定时模式时兜底还原，避免提交非法目标。
+watch(scheduleMode, (mode) => {
+  if (mode === 'listen') return
+  targetChats.value.forEach((chat) => {
+    if (chat.chatId === ALL_CHATS_CHAT_ID) {
+      chat.chatId = 0
+      chat.chatName = ''
+      chat.messageThreadId = ''
+    }
+  })
+})
+// 「所有会话」是全局目标，不能与其他目标会话共存。
+watch(selectedChatId, (id) => {
+  if (id !== ALL_CHATS_CHAT_ID || targetChats.value.length <= 1) return
+  const current = targetChats.value[activeChatIndex.value]
+  targetChats.value = current ? [current] : [targetChats.value[0]]
+  activeChatIndex.value = 0
+  toast.warning(t('taskForm.allChatsExclusive'))
 })
 const selectedAccount = computed({
   get: () => activeChat.value?.sourceAccount || selectedAccounts.value[0] || '',
@@ -387,6 +406,7 @@ onUnmounted(() => {
 })
 const selectChat=(c: ChatInfo)=>{selectedChatId.value=c.id;selectedChatName.value=c.title||c.username||String(c.id);chatSearch.value='';chatSearchResults.value=[]}
 const addTargetChat = () => {
+  if (targetChats.value.some((c) => c.chatId === ALL_CHATS_CHAT_ID)) return
   targetChats.value.push({
     id: nextChatDraftId(),
     chatId: 0,
@@ -413,6 +433,10 @@ const toggleBulkChat = (chatId: number) => {
 const applyBulkPickedChats = () => {
   if (!bulkSelectedChatIds.value.length) {
     toast.error(t('taskForm.noChatSelected'))
+    return
+  }
+  if (targetChats.value.some((c) => c.chatId === ALL_CHATS_CHAT_ID)) {
+    toast.warning(t('taskForm.allChatsExclusive'))
     return
   }
   const existing = new Set(targetChats.value.map(c => c.chatId).filter(Boolean))
@@ -685,6 +709,7 @@ onMounted(() => { loadAccounts() })
     <TaskFormTargetSection
       :is-editing="isEditing"
       :create-mode="createMode"
+      :allow-all-chats="scheduleMode === 'listen'"
       :target-chats="targetChats"
       :active-chat-index="activeChatIndex"
       :selected-account="selectedAccount"

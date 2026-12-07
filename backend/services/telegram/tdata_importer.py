@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import logging
 import re
 import shutil
 import sqlite3
@@ -17,8 +16,6 @@ from typing import Any, Dict, Optional
 from pyrogram.storage.sqlite_storage import SCHEMA, SQLiteStorage
 
 from backend.services.telegram.session_importer import insert_session_record
-
-logger = logging.getLogger(__name__)
 
 HEX_FOLDER_PATTERN = re.compile(r"^[0-9A-Fa-f]{16}$")
 
@@ -104,28 +101,89 @@ def extract_tdata_zip(zip_path: Path, target_dir: Path) -> Path:
     return target_dir
 
 
-def _check_opentele_available() -> tuple[Any, Any]:
-    """Check if opentele is installed and can be loaded without importing issues."""
+_TDATA_DEPENDENCY_MESSAGE = (
+    "TDATA_CONVERTER_UNAVAILABLE: TData converter dependency 'opentele-ng' is "
+    "not installed or failed to import (install with "
+    '`pip install "tg-signer[tdata]"`)'
+)
+
+
+def _load_tdesktop_class() -> Any:
+    """Load ``opentele.td.TDesktop`` lazily.
+
+    ``opentele-ng`` is a pure-Python fork of opentele without the PyQt5
+    runtime, so it is safe to use in headless server containers.
+    """
     if "opentele" in sys.modules and sys.modules["opentele"] is None:
+        raise RuntimeError(_TDATA_DEPENDENCY_MESSAGE)
+
+    try:
+        from opentele.td import TDesktop
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:
+        raise RuntimeError(f"{_TDATA_DEPENDENCY_MESSAGE}: {exc}") from exc
+
+    return TDesktop
+
+
+def _map_password_error(exc: BaseException, password: Optional[str]) -> None:
+    """Translate opentele passcode exceptions into stable API error codes."""
+    err_msg = str(exc).lower()
+    err_type = type(exc).__name__.lower()
+
+    password_hint = (
+        "passcode" in err_msg
+        or "password" in err_msg
+        or "decrypt" in err_msg
+        or "passcode" in err_type
+        or "password" in err_type
+        or "decrypt" in err_type
+    )
+    if not password_hint:
+        return
+
+    if not password:
+        raise ValueError("TDATA_PASSWORD_REQUIRED") from None
+    if "wrong" in err_msg or "wrong" in err_type or "invalid" in err_msg:
+        raise ValueError("TDATA_PASSWORD_INVALID") from None
+    if "passcode" in err_msg or "password" in err_msg or "decrypt" in err_msg:
+        raise ValueError("TDATA_PASSWORD_INVALID") from None
+
+
+def _write_pyrogram_session(
+    target_session_file: Path,
+    *,
+    dc_id: int,
+    auth_key: bytes,
+    user_id: int,
+) -> None:
+    """Create a Pyrogram-compatible SQLite session from raw tdata credentials."""
+    if not isinstance(auth_key, (bytes, bytearray)) or len(auth_key) != 256:
         raise RuntimeError(
-            "TDATA_CONVERTER_UNAVAILABLE: Optional dependency 'opentele' is not installed"
+            "TDATA_CONVERSION_FAILED: tdata auth key is invalid "
+            f"(expected 256 bytes, got {len(auth_key) if auth_key else 0})"
         )
 
     try:
-        import opentele
-        from opentele.td import TDesktop
+        target_session_file.unlink()
+    except FileNotFoundError:
+        pass
 
-        return opentele, TDesktop
-    except (KeyboardInterrupt, SystemExit):
-        raise
-    except (ImportError, ModuleNotFoundError) as exc:
-        raise RuntimeError(
-            "TDATA_CONVERTER_UNAVAILABLE: Optional dependency 'opentele' is not installed"
-        ) from exc
-    except BaseException as exc:
-        raise RuntimeError(
-            f"TDATA_CONVERTER_UNAVAILABLE: Optional dependency 'opentele' failed to initialize: {exc}"
-        ) from exc
+    conn = sqlite3.connect(str(target_session_file))
+    try:
+        conn.executescript(SCHEMA)
+        conn.execute("INSERT INTO version VALUES (?)", (SQLiteStorage.VERSION,))
+        insert_session_record(
+            conn.cursor(),
+            dc_id=int(dc_id),
+            auth_key=bytes(auth_key),
+            date=int(time.time()),
+            user_id=int(user_id or 0),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def convert_tdata_to_session(
@@ -134,128 +192,59 @@ def convert_tdata_to_session(
     session_dir: Path,
     password: Optional[str] = None,
 ) -> Path:
-    """Convert Telegram Desktop tdata directory to a Pyrogram SQLite session file.
+    """Convert a Telegram Desktop tdata directory to a Pyrogram SQLite session.
 
-    Requires the optional 'opentele' library.
+    Uses ``opentele-ng`` only to read/decrypt tdata, then writes the MTProto
+    credentials directly. This avoids Telethon/Pyrogram client construction
+    and works fully offline.
     """
-    opentele, tdesktop_cls = _check_opentele_available()
+    tdesktop_cls = _load_tdesktop_class()
 
     tdata_dir = Path(tdata_dir).resolve()
     session_dir = Path(session_dir).resolve()
     session_dir.mkdir(parents=True, exist_ok=True)
     target_session_file = session_dir / f"{account_name}.session"
 
-    td = None
     try:
-        # Check if opentele.td.TData.Create exists (e.g. specialized wrappers)
-        if (
-            hasattr(opentele, "td")
-            and hasattr(opentele.td, "TData")
-            and hasattr(opentele.td.TData, "Create")
-        ):
-            if password:
-                td = opentele.td.TData.Create(str(tdata_dir), password=password)
-            else:
-                td = opentele.td.TData.Create(str(tdata_dir))
-        elif tdesktop_cls:
-            td = tdesktop_cls(basePath=str(tdata_dir), passcode=password)
-        else:
-            raise RuntimeError(
-                "TDATA_CONVERTER_UNAVAILABLE: No compatible TData parser found in opentele"
-            )
+        td = tdesktop_cls(basePath=str(tdata_dir), passcode=password)
     except Exception as exc:
-        err_msg = str(exc).lower()
-        err_type = type(exc).__name__.lower()
-        if "wrong" in err_msg or "wrong" in err_type or "invalid" in err_msg:
-            raise ValueError("TDATA_PASSWORD_INVALID") from None
-        if (
-            "passcode" in err_msg
-            or "password" in err_msg
-            or "needed" in err_msg
-            or "required" in err_msg
-            or "passcode" in err_type
-        ):
-            if not password:
-                raise ValueError("TDATA_PASSWORD_REQUIRED") from None
-            raise ValueError("TDATA_PASSWORD_INVALID") from None
-        raise
+        _map_password_error(exc, password)
+        raise RuntimeError(f"TDATA_CONVERSION_FAILED: {exc}") from exc
 
-    # Handle object inspection if loaded check is supported
-    if hasattr(td, "isLoaded") and callable(td.isLoaded):
-        if not td.isLoaded():
-            if not password:
-                raise ValueError("TDATA_PASSWORD_REQUIRED")
-            raise ValueError("TDATA_PASSWORD_INVALID")
+    if hasattr(td, "isLoaded") and callable(td.isLoaded) and not td.isLoaded():
+        raise RuntimeError(
+            "TDATA_CONVERSION_FAILED: Failed to load tdata "
+            "(invalid structure or passcode)"
+        )
 
-    if (
-        hasattr(td, "hasPasscode")
-        and callable(td.hasPasscode)
-        and td.hasPasscode()
-        and not password
-    ):
-        raise ValueError("TDATA_PASSWORD_REQUIRED")
+    account = getattr(td, "mainAccount", None)
+    if account is None:
+        accounts = getattr(td, "accounts", None) or []
+        if accounts:
+            account = accounts[0]
+    if account is None:
+        raise RuntimeError("TDATA_CONVERSION_FAILED: No account found in tdata")
 
-    # If the converted result already created a file or is a path
-    if isinstance(td, (str, Path)) and Path(td).is_file():
-        shutil.copyfile(Path(td), target_session_file)
-        return target_session_file
+    auth_key_obj = getattr(account, "authKey", None)
+    if auth_key_obj is None:
+        raise RuntimeError(
+            "TDATA_CONVERSION_FAILED: tdata does not contain a readable auth key"
+        )
 
-    if hasattr(td, "ToPyrogram") and callable(td.ToPyrogram):
-        try:
-            import inspect
+    auth_key = getattr(auth_key_obj, "key", None)
+    dc_id = getattr(auth_key_obj, "dcId", None)
+    user_id = getattr(account, "UserId", getattr(account, "user_id", 0))
 
-            pyro_res = td.ToPyrogram(str(session_dir / account_name))
-            if inspect.isawaitable(pyro_res):
-                import asyncio
+    if dc_id is None or int(dc_id) <= 0:
+        raise RuntimeError("TDATA_CONVERSION_FAILED: tdata auth key has no valid DC id")
 
-                try:
-                    loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    loop = None
-                if loop and loop.is_running():
-                    import concurrent.futures
-
-                    with concurrent.futures.ThreadPoolExecutor() as pool:
-                        pool.submit(asyncio.run, pyro_res).result()
-                else:
-                    asyncio.run(pyro_res)
-        except Exception as e:
-            logger.debug("ToPyrogram direct call result: %s", e)
-
-    elif hasattr(td, "ToTelethon") and callable(td.ToTelethon):
-        td.ToTelethon(str(session_dir / account_name))
-
-    elif hasattr(td, "mainAccount") or hasattr(td, "authKey"):
-        account = getattr(td, "mainAccount", td)
-        auth_key_obj = getattr(account, "authKey", None)
-        if auth_key_obj:
-            dc_id = getattr(auth_key_obj, "dcId", 2)
-            key = getattr(auth_key_obj, "key", None)
-            user_id = getattr(account, "UserId", getattr(account, "user_id", 0))
-            if key:
-                conn = sqlite3.connect(target_session_file)
-                try:
-                    conn.executescript(SCHEMA)
-                    conn.execute(
-                        "INSERT INTO version VALUES (?)", (SQLiteStorage.VERSION,)
-                    )
-                    insert_session_record(
-                        conn.cursor(),
-                        dc_id=int(dc_id),
-                        auth_key=key,
-                        date=int(time.time()),
-                        user_id=int(user_id),
-                    )
-                    conn.commit()
-                finally:
-                    conn.close()
-
-    if target_session_file.is_file():
-        return target_session_file
-
-    raise RuntimeError(
-        "TDATA_CONVERSION_FAILED: Failed to generate session file from tdata archive"
+    _write_pyrogram_session(
+        target_session_file,
+        dc_id=int(dc_id),
+        auth_key=auth_key,
+        user_id=int(user_id or 0),
     )
+    return target_session_file
 
 
 async def import_tdata_session(

@@ -18,6 +18,10 @@ from backend.services.keyword_monitor.continue_actions import (
 # 规则符号显式导入（含下划线私有名）：star import + globals 注入会让静态检查、
 # IDE 跳转与重构全部失效，且 rules 新增符号会静默改变本模块命名空间
 from backend.services.keyword_monitor.rules import (
+    ALL_CHATS_CHAT_ID,
+    ALL_CHATS_NAME,
+    ANY_MATCH_MODES,
+    ANY_MESSAGE_KEYWORD,
     KeywordMonitorRule,
     _action_has_unsafe_keyword_regex,
     _action_ignore_self,
@@ -35,6 +39,7 @@ from backend.services.keyword_monitor.rules import (
     _parse_keywords,
     _parse_sender_filter,
     logger,
+    select_rules_for_message,
     settings,
 )
 from backend.services.push_notifications import send_keyword_push
@@ -225,13 +230,17 @@ class KeywordMonitorService:
         }
 
     def _describe_rule(self, rule: KeywordMonitorRule) -> str:
-        keywords = _parse_keywords(
-            rule.action.get("keywords"),
-            split_commas=_keyword_split_commas(rule.action),
-        )
-        preview = ", ".join(keywords[:3])
-        if len(keywords) > 3:
-            preview += f" ... 共 {len(keywords)} 条"
+        mode = (rule.action.get("match_mode") or "contains").strip()
+        if mode in ANY_MATCH_MODES:
+            preview = ANY_MESSAGE_KEYWORD
+        else:
+            keywords = _parse_keywords(
+                rule.action.get("keywords"),
+                split_commas=_keyword_split_commas(rule.action),
+            )
+            preview = ", ".join(keywords[:3])
+            if len(keywords) > 3:
+                preview += f" ... 共 {len(keywords)} 条"
         push_channel = str(rule.action.get("push_channel") or "telegram").strip()
         continue_actions = self._continue_actions(rule.action)
         parts = [
@@ -300,12 +309,23 @@ class KeywordMonitorService:
                     chat_id_int = int(chat_id)
                 except (TypeError, ValueError):
                     continue
+                chat_name = str(
+                    chat.get("name")
+                    or (
+                        ALL_CHATS_NAME
+                        if chat_id_int == ALL_CHATS_CHAT_ID
+                        else chat_id_int
+                    )
+                )
                 for action in chat.get("actions") or []:
                     try:
                         action_id = int(action.get("action"))
                     except (TypeError, ValueError, AttributeError):
                         continue
-                    if action_id != 8 or not _parse_keywords(
+                    if action_id != 8:
+                        continue
+                    match_mode = str(action.get("match_mode") or "contains").strip()
+                    if match_mode not in ANY_MATCH_MODES and not _parse_keywords(
                         action.get("keywords"),
                         split_commas=_keyword_split_commas(action),
                     ):
@@ -322,7 +342,7 @@ class KeywordMonitorService:
                                     account_name=account_name,
                                     task_name=task_name,
                                     chat_id=chat_id_int,
-                                    chat_name=str(chat.get("name") or chat_id_int),
+                                    chat_name=chat_name,
                                     message_thread_id=_as_int_or_none(
                                         chat.get("message_thread_id")
                                     ),
@@ -339,7 +359,7 @@ class KeywordMonitorService:
                             account_name=account_name,
                             task_name=task_name,
                             chat_id=chat_id_int,
-                            chat_name=str(chat.get("name") or chat_id_int),
+                            chat_name=chat_name,
                             message_thread_id=_as_int_or_none(
                                 chat.get("message_thread_id")
                             ),
@@ -534,17 +554,17 @@ class KeywordMonitorService:
             ):
                 return
             message_thread_id = self._message_thread_id(message)
-            same_chat_rules = [
-                rule
-                for rule in self._rules
-                if rule.account_name == account_name and rule.chat_id == message.chat.id
-            ]
-            if not same_chat_rules:
+            message_rules = select_rules_for_message(
+                self._rules,
+                account_name=account_name,
+                chat_id=message.chat.id,
+            )
+            if not message_rules:
                 return
             is_self_message = _message_is_self(message)
             matched_rules = [
                 rule
-                for rule in same_chat_rules
+                for rule in message_rules
                 if _message_matches_thread(message, rule.message_thread_id)
                 and _message_matches_sender(message, rule.sender_filter)
                 and not (is_self_message and _action_ignore_self(rule.action))
@@ -552,7 +572,7 @@ class KeywordMonitorService:
             ]
             if not matched_rules:
                 thread_candidates = _message_thread_candidates(message)
-                for rule in same_chat_rules:
+                for rule in message_rules:
                     if rule.message_thread_id is None:
                         continue
                     if not self._should_log_rule_event(
@@ -930,7 +950,16 @@ class KeywordMonitorService:
                 account_rules = [
                     rule for rule in rules if rule.account_name == account_name
                 ]
-                chat_ids = sorted({rule.chat_id for rule in account_rules})
+                has_all_chats = any(
+                    rule.chat_id == ALL_CHATS_CHAT_ID for rule in account_rules
+                )
+                chat_ids = sorted(
+                    {
+                        rule.chat_id
+                        for rule in account_rules
+                        if rule.chat_id != ALL_CHATS_CHAT_ID
+                    }
+                )
                 # 每个账号独立解析凭据：单账号配置异常只影响该账号，
                 # 不得让其他账号沿用上一次解析结果（凭据交叉污染）。
                 try:
@@ -1057,17 +1086,15 @@ class KeywordMonitorService:
                     ) -> None:
                         await self._on_message(name, client, message)
 
+                    message_filter = filters.text | filters.caption
+                    if not has_all_chats:
+                        message_filter = filters.chat(chat_ids) & message_filter
+
                     handler_ref = client.add_handler(
-                        MessageHandler(
-                            handler,
-                            filters.chat(chat_ids) & (filters.text | filters.caption),
-                        )
+                        MessageHandler(handler, message_filter)
                     )
                     edited_handler_ref = client.add_handler(
-                        EditedMessageHandler(
-                            handler,
-                            filters.chat(chat_ids) & (filters.text | filters.caption),
-                        )
+                        EditedMessageHandler(handler, message_filter)
                     )
                     try:
                         await client.__aenter__()
@@ -1104,7 +1131,9 @@ class KeywordMonitorService:
                     )
                     started_accounts.add(account_name)
                     logger.info(
-                        "关键词监听已启动 account=%s chats=%s", account_name, chat_ids
+                        "关键词监听已启动 account=%s chats=%s",
+                        account_name,
+                        ALL_CHATS_NAME if has_all_chats else chat_ids,
                     )
                     for rule in account_rules:
                         self._append_rule_log(

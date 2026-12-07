@@ -30,20 +30,22 @@ TG-SignPulse 当前支持以下登录流程：
 | Telethon `.session` | 自动转换为 Pyrogram SQLite 结构 |
 | Pyrogram `.session` | 直接校验并落盘 |
 | Pyrogram StringSession | 转换为本地会话文件 |
-| TData `.zip` | Telegram Desktop 归档，需服务端安装可选依赖（见下） |
+| TData `.zip` | Telegram Desktop 归档，官方镜像已内置依赖；源码部署需安装可选依赖（见下） |
 
 - Telethon **StringSession 不支持**（以 `1` 开头的字符串会被拒绝），请改用 `.session` 文件或 Pyrogram StringSession。
 - 导入前会先做一次 `get_me()` 首次连接校验，未授权/失效会话会被拒绝且不落盘。
 - 目标账号已存在时默认拒绝（HTTP 409），需显式勾选「覆盖同名已有账号」。
 - 单次上传上限 50MB；TData 归档另有限制：解压后总量 ≤ 100MB 且文件数 ≤ 1000（防解压炸弹）。
 
-TData 转换依赖可选 GUI 依赖组（`opentele`，其导入期需要 PyQt5 与 telethon）：
+TData 转换使用纯 Python 的 [`opentele-ng`](https://pypi.org/project/opentele-ng/)（`opentele` 的维护分支，无需 PyQt5，可在无头服务器/精简容器中运行）。官方 Docker 镜像已内置该依赖；源码部署时需安装可选的 `tdata` 依赖组（要求 Python 3.11+）：
 
 ```bash
-pip install "tg-signer[gui]"        # 或 uv sync --extra gui
+pip install "tg-signer[tdata]"      # 或 uv sync --extra tdata
 ```
 
-未安装时导入 TData 会返回 `TDATA_CONVERTER_UNAVAILABLE`，`.session` / StringSession 导入不受影响。
+> 若此前安装过旧版 `opentele`（导入路径同为 `opentele`），请先执行 `pip uninstall opentele`，避免两个发行版覆盖同一模块。
+
+未安装时导入 TData 会返回 `TDATA_CONVERTER_UNAVAILABLE`，按提示安装即可；`.session` / StringSession 导入不受影响。
 
 ## 派生独立 Session 导出
 

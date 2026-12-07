@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mockI18nPassthrough } from './composable-test-utils'
 import TaskFormTargetSection from '../components/tasks/TaskFormTargetSection.vue'
 import * as api from '../lib/api'
+import { ALL_CHATS_CHAT_ID } from '../lib/types'
 
 vi.mock('../composables/useI18n', () => ({
   useI18n: () => mockI18nPassthrough(),
@@ -151,5 +152,35 @@ describe('TaskFormTargetSection - Folders and Topics', () => {
     await mainTimelineBtn.trigger('click')
     expect(wrapper.emitted('update:messageThreadId')).toBeTruthy()
     expect(wrapper.emitted('update:messageThreadId')![0]).toEqual([''])
+  })
+
+  it('shows the all-chats option only when allowed', async () => {
+    const hiddenWrapper = mountSection()
+    await flushPromises()
+    expect(
+      hiddenWrapper.find(`[data-value="${ALL_CHATS_CHAT_ID}"]`).exists(),
+    ).toBe(false)
+
+    const wrapper = mountSection({ allowAllChats: true })
+    await flushPromises()
+    const allChatsBtn = wrapper.find(`[data-value="${ALL_CHATS_CHAT_ID}"]`)
+    expect(allChatsBtn.exists()).toBe(true)
+
+    await allChatsBtn.trigger('click')
+    expect(wrapper.emitted('update:selectedChatId')![0]).toEqual([
+      ALL_CHATS_CHAT_ID,
+    ])
+    expect(wrapper.emitted('update:selectedChatName')![0]).toEqual([
+      'taskForm.allChats',
+    ])
+    expect(wrapper.emitted('update:messageThreadId')![0]).toEqual([''])
+  })
+
+  it('does not fetch forum topics for all chats', async () => {
+    vi.mocked(api.listForumTopics).mockClear()
+    mountSection({ allowAllChats: true, selectedChatId: ALL_CHATS_CHAT_ID })
+    await flushPromises()
+
+    expect(api.listForumTopics).not.toHaveBeenCalled()
   })
 })

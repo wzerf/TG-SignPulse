@@ -44,17 +44,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends build-essential
 COPY pyproject.toml README.md uv.lock /app/
 COPY tg_signer/__init__.py /app/tg_signer/__init__.py
 
-# tgcrypto 为 C 扩展，仅在 amd64 安装；arm64 走 kurigram 纯 Python 回退
-# （ kurigram 启动时会打印 TgCrypto missing 提示，属预期行为）。
-ARG TARGETPLATFORM
+# speedup: tgcrypto-pyrofork 为 kurigram 提供 `tgcrypto` 加速模块，
+#           amd64/arm64 均有 wheel，不再需要按架构分支安装。
+# tdata:    opentele-ng（纯 Python，无 Qt），让面板可直接导入 Telegram Desktop
+#           的 tdata 归档，无需额外的系统库或 GUI 依赖。
 RUN pip install --no-cache-dir uv && \
-  if [ "${TARGETPLATFORM:-}" = "linux/amd64" ] || [ "$(uname -m)" = "x86_64" ]; then \
-    uv export --locked --format requirements-txt --no-hashes --extra speedup --no-emit-project \
-      -o /tmp/requirements.txt; \
-  else \
-    uv export --locked --format requirements-txt --no-hashes --no-emit-project \
-      -o /tmp/requirements.txt; \
-  fi && \
+  uv export --locked --format requirements-txt --no-hashes \
+    --extra speedup --extra tdata --no-emit-project \
+    -o /tmp/requirements.txt && \
   pip install --no-cache-dir -r /tmp/requirements.txt && \
   rm -f /tmp/requirements.txt
 
@@ -78,7 +75,9 @@ RUN mkdir -p /data && \
   chown -R app:app /data
 
 COPY docker/entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+# Windows 上检出的脚本可能是 CRLF，shebang 会变成 /bin/sh\r 导致容器启动失败。
+# 构建时统一转为 LF，再授予执行权限。
+RUN sed -i 's/\r$//' /entrypoint.sh && chmod +x /entrypoint.sh
 
 # 运行期身份由 entrypoint.sh 统一通过 gosu 降权至 app (10001:10001)；
 # 入口保持 root 以便在启动时自动自愈挂载卷中历史文件的属主与读写权限（兼容旧版本平滑升级）。

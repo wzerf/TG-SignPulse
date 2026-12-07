@@ -55,13 +55,19 @@ dev = [
     "jsonschema>=4.0.0",
 ]
 speedup = [
-    "tgcrypto"
+    # tgcrypto-pyrofork 与 tgcrypto 提供同一个 `tgcrypto` 模块，
+    # 但它有 Python 3.10–3.14 且覆盖 arm64 的 wheel，避免与 tdata 依赖重复安装。
+    "tgcrypto-pyrofork>=1.2.8"
 ]
-# GUI 相关可选依赖：opentele 在导入期硬依赖 PyQt5 与 telethon，
-# 仅用于本地 Telegram Desktop (tdata) 会话转换，无头服务端不需要。
-# 安装：pip install "tg-signer[gui]" / uv sync --extra gui
+# TData 转换依赖：opentele-ng 是 opentele 的纯 Python 维护分支，
+# 去掉了 PyQt5 运行时，可直接在无头服务端 / 精简容器中使用。
+# 安装：pip install "tg-signer[tdata]" / uv sync --extra tdata
+tdata = [
+    "opentele-ng>=1.5.0,<2; python_version >= '3.11'",
+]
+# 兼容旧安装命令：gui 曾用于安装 opentele，现已更名为 tdata。
 gui = [
-    "opentele>=1.15.1",
+    "opentele-ng>=1.5.0,<2; python_version >= '3.11'",
 ]
 
 [project.urls]

@@ -18,6 +18,7 @@ import { useI18n } from './useI18n'
 import { useToast } from './useToast'
 import { useActiveRunsStore } from '../stores/activeRuns'
 import { devLog } from '../lib/devLog'
+import { ALL_CHATS_CHAT_ID } from '../lib/types'
 import { resolveTaskAccountNames } from '../lib/task-list-map'
 import { AVATAR_FETCH_CONCURRENCY, mapPool } from '../lib/async-pool'
 import { startChainPoll, type ChainPollHandle } from '../lib/chain-poll'
@@ -384,7 +385,7 @@ export function useTaskListRuntime(options: {
 
     const avatarJobs = options.tasks.value.flatMap((task) => {
       const firstChat = task.raw.chats?.[0]
-      if (!firstChat) return []
+      if (!firstChat || firstChat.chat_id === ALL_CHATS_CHAT_ID) return []
       const avatarAccount = firstChat.source_account || options.getTaskAccountName(task.raw)
       if (!avatarAccount) return []
       return [{ task, avatarAccount, chatId: firstChat.chat_id as number }]

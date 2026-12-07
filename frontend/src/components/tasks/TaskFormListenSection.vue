@@ -45,7 +45,7 @@ const emit = defineEmits<{
       <h4 class="ui-form-step-title text-emerald-600 dark:text-emerald-400">{{ t('taskForm.keywordListener') }}</h4>
     </div>
     <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-      <div class="md:col-span-2 space-y-1.5">
+      <div v-if="matchMode !== 'any'" class="md:col-span-2 space-y-1.5">
         <label class="ui-label" for="task-form-keywords">{{ t('taskForm.keywords') }}</label>
         <textarea
           id="task-form-keywords"
@@ -56,12 +56,19 @@ const emit = defineEmits<{
           @input="emit('update:keywords', ($event.target as HTMLTextAreaElement).value)"
         />
       </div>
+      <div
+        v-else
+        class="md:col-span-2 rounded border border-emerald-200/70 bg-emerald-50/60 px-3 py-2.5 text-[11px] leading-relaxed text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/20 dark:text-emerald-300"
+      >
+        {{ t('taskForm.matchAnyHint') }}
+      </div>
       <div class="space-y-1.5">
         <label class="ui-label">{{ t('taskForm.matchMode') }}</label>
         <CustomSelect
           :model-value="matchMode"
           :aria-label="t('taskForm.matchMode')"
           :options="[
+            { label: t('taskForm.matchAny'), value: 'any' },
             { label: t('taskForm.matchContains'), value: 'contains' },
             { label: t('taskForm.matchExact'), value: 'exact' },
             { label: t('taskForm.matchRegex'), value: 'regex' },

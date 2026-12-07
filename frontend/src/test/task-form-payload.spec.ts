@@ -4,6 +4,7 @@ import {
   buildTaskFormPayload,
 } from '../lib/task-form-payload'
 import { resetActionIdCounter } from '../lib/task-form-utils'
+import { ALL_CHATS_CHAT_ID } from '../lib/types'
 
 beforeEach(() => {
   resetActionIdCounter()
@@ -33,6 +34,28 @@ describe('buildListenAction', () => {
     expect(la.active_time_start).toBe('09:00')
     expect(la.active_time_end).toBe('22:30')
     expect(la.continue_actions).toHaveLength(1)
+  })
+
+  it('builds any-message mode without keywords', () => {
+    const la = buildListenAction(
+      {
+        listenerKeywords: 'ignored old keyword',
+        listenerMatchMode: 'any',
+        listenerPushChannel: 'telegram',
+        listenerForwardChatId: '',
+        listenerForwardThreadId: '',
+        listenerBarkUrl: '',
+        listenerCustomUrl: '',
+        listenerServerChanKey: '',
+        listenerIgnoreSelf: true,
+        listenerTimeWindowEnabled: false,
+        listenerActiveTimeStart: '09:00',
+        listenerActiveTimeEnd: '22:00',
+      },
+      [],
+    )
+    expect(la.match_mode).toBe('any')
+    expect(la.keywords).toEqual([])
   })
 })
 
@@ -122,6 +145,49 @@ describe('buildTaskFormPayload', () => {
     expect(payload.execution_mode).toBe('listen')
     expect(payload.chats?.[0]?.actions?.[0]?.action).toBe(8)
     expect(payload.chats?.[0]?.actions?.[0]?.bark_url).toBe('https://bark.example/x')
+  })
+
+  it('preserves the all-chats sentinel for listen tasks', () => {
+    const payload = buildTaskFormPayload({
+      taskName: 'listen_all',
+      selectedAccounts: ['acc1'],
+      allAccountsMode: false,
+      scheduleMode: 'listen',
+      timeRange: '08:00',
+      retryCount: 1,
+      targetChats: [
+        {
+          chatId: ALL_CHATS_CHAT_ID,
+          chatName: '所有会话',
+          messageThreadId: '',
+          senderFilter: '',
+          sourceAccount: 'acc1',
+        },
+      ],
+      fallbackChatId: 0,
+      fallbackChatName: '',
+      fallbackThreadId: '',
+      fallbackSenderFilter: '',
+      fallbackSourceAccount: '',
+      actions: [],
+      listenerKeywords: 'kw',
+      listenerMatchMode: 'contains',
+      listenerPushChannel: 'telegram',
+      listenerForwardChatId: '',
+      listenerForwardThreadId: '',
+      listenerBarkUrl: '',
+      listenerCustomUrl: '',
+      listenerServerChanKey: '',
+      listenerIgnoreSelf: true,
+      listenerTimeWindowEnabled: false,
+      listenerActiveTimeStart: '09:00',
+      listenerActiveTimeEnd: '22:00',
+    })
+
+    expect(payload.execution_mode).toBe('listen')
+    expect(payload.chats?.[0]?.chat_id).toBe(ALL_CHATS_CHAT_ID)
+    expect(payload.chats?.[0]?.name).toBe('所有会话')
+    expect(payload.chats?.[0]?.actions?.[0]?.action).toBe(8)
   })
 
   it('preserves tags in payload', () => {

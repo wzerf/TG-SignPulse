@@ -1,6 +1,9 @@
 /** 旧版 ORM 账号/任务/任务日志类型已删除：面板统一使用 api.ts 的 AccountInfo / SignTask / SignTaskHistoryItem。
  *  保留 TokenResponse 及下方视图模型类型。 */
 
+/** 关键词监听任务：-1 表示监听该账号下的所有会话 */
+export const ALL_CHATS_CHAT_ID = -1;
+
 export type TokenResponse = {
   access_token: string;
   token_type: string;
@@ -253,7 +256,7 @@ const API_ERROR_CODE_MESSAGES: Record<string, string> = {
   API_CREDENTIALS_MIXED_PAIR: 'Changing the API ID requires re-entering the API Hash',
   API_ID_INVALID: 'api_id must be a positive integer',
   DATA_DIR_NOT_WRITABLE: 'Data directory is not writable',
-  TDATA_CONVERTER_UNAVAILABLE: 'TData converter is not available on server (opentele is required)',
+  TDATA_CONVERTER_UNAVAILABLE: 'TData converter is not available on server (opentele-ng is required)',
   TDATA_PASSWORD_REQUIRED: 'This TData requires a local passcode',
   TDATA_PASSWORD_INVALID: 'Incorrect TData passcode',
 }

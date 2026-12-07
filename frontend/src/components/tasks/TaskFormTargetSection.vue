@@ -8,6 +8,7 @@ import CustomSelect from '../CustomSelect.vue'
 import type { ChatInfo, FolderItem, TopicItem } from '../../lib/api'
 import { listAccountFolders, listForumTopics } from '../../lib/api'
 import { getAuthToken } from '../../lib/api/core'
+import { ALL_CHATS_CHAT_ID } from '../../lib/types'
 import { useI18n } from '../../composables/useI18n'
 
 export type TargetChatDraft = {
@@ -56,6 +57,8 @@ const resetSearchActive = () => {
 const props = defineProps<{
   isEditing: boolean
   createMode: 'shared' | 'split'
+  /** 仅关键词监听任务允许选择「所有会话」 */
+  allowAllChats?: boolean
   targetChats: TargetChatDraft[]
   activeChatIndex: number
   selectedAccount: string
@@ -91,10 +94,18 @@ const emit = defineEmits<{
 }>()
 
 const onChatIdUpdate = (id: number) => {
+  if (id === ALL_CHATS_CHAT_ID) {
+    emit('update:selectedChatId', id)
+    emit('update:selectedChatName', t('taskForm.allChats'))
+    emit('update:messageThreadId', '')
+    return
+  }
   emit('update:selectedChatId', id)
   const found = props.availableChats.find((c) => c.id === id)
   emit('update:selectedChatName', found?.title || found?.username || String(id))
 }
+
+const allChatsSelected = computed(() => props.selectedChatId === ALL_CHATS_CHAT_ID)
 
 // ─── Chat Folders ───
 const folders = ref<FolderItem[]>([])
@@ -154,13 +165,20 @@ const selectOptions = computed(() => {
     const selected = props.availableChats.find((c) => c.id === props.selectedChatId)
     if (selected) list.unshift(selected)
   }
-  return [
+  const options = [
     {
       label: props.chatListRefreshing ? t('taskForm.loadingChats') : t('taskForm.selectChat'),
       value: 0,
     },
     ...list.map((c) => ({ label: c.title || c.username || String(c.id), value: c.id })),
   ]
+  if (props.allowAllChats) {
+    options.splice(1, 0, {
+      label: t('taskForm.allChats'),
+      value: ALL_CHATS_CHAT_ID,
+    })
+  }
+  return options
 })
 
 // ─── Forum Topics ───
@@ -169,7 +187,7 @@ const topicsLoading = ref(false)
 const isCustomTopic = ref(false)
 
 const loadTopics = async (accountName: string, chatId: number) => {
-  if (!accountName || !chatId) {
+  if (!accountName || !chatId || chatId === ALL_CHATS_CHAT_ID) {
     topics.value = []
     return
   }
@@ -233,7 +251,12 @@ const onTopicChange = (val: string | number) => {
         <span class="ui-form-step-num">02</span>
         <h4 class="ui-form-step-title text-sky-600 dark:text-sky-400">{{ t('taskForm.targetChat') }}</h4>
       </div>
-      <button type="button" class="text-[11px] text-sky-600 dark:text-sky-400 hover:underline font-medium" @click="emit('add-target')">
+      <button
+        type="button"
+        class="text-[11px] text-sky-600 dark:text-sky-400 hover:underline font-medium disabled:opacity-40 disabled:cursor-not-allowed disabled:no-underline"
+        :disabled="allChatsSelected"
+        @click="emit('add-target')"
+      >
         + {{ t('taskForm.addTargetChat') }}
       </button>
     </div>
@@ -342,6 +365,15 @@ const onTopicChange = (val: string | number) => {
           <AlertTriangle class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
           <span>{{ chatListError }}</span>
         </p>
+        <p v-if="allChatsSelected" class="text-[10px] text-sky-600 dark:text-sky-400 mt-1 leading-relaxed">
+          {{ t('taskForm.allChatsHint') }}
+        </p>
+        <p
+          v-else-if="allowAllChats"
+          class="text-[10px] text-[var(--sp-text-muted)] mt-1 leading-relaxed"
+        >
+          {{ t('taskForm.allChatsAvailableHint') }}
+        </p>
       </div>
       <div class="space-y-1.5 relative">
         <label class="ui-label" id="task-form-search-chat-label" for="task-form-search-chat">{{ t('taskForm.searchChat') }}</label>
@@ -391,7 +423,7 @@ const onTopicChange = (val: string | number) => {
     </div>
 
     <!-- Forum Topics 发现与快捷选择（当识别出论坛话题时呈现） -->
-    <div v-if="topicsLoading || topics.length > 0" class="mt-3 space-y-1.5 p-3 rounded bg-sky-50/50 dark:bg-sky-950/20 border border-sky-200 dark:border-sky-800/50">
+    <div v-if="!allChatsSelected && (topicsLoading || topics.length > 0)" class="mt-3 space-y-1.5 p-3 rounded bg-sky-50/50 dark:bg-sky-950/20 border border-sky-200 dark:border-sky-800/50">
       <div class="flex items-center justify-between gap-2">
         <label class="ui-label mb-0 flex items-center gap-1 text-sky-700 dark:text-sky-300 font-medium">
           <MessageSquare class="w-3.5 h-3.5" />
@@ -415,7 +447,7 @@ const onTopicChange = (val: string | number) => {
       v-if="showAdvanced || isCustomTopic || activeTopicValue === '__custom__'"
       class="mt-3 grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-dashed border-[var(--sp-border)] dark:border-[var(--sp-border)]"
     >
-      <div class="space-y-1.5">
+      <div v-if="!allChatsSelected" class="space-y-1.5">
         <label class="ui-label" for="task-form-thread">{{ t('taskForm.threadId') }}</label>
         <input
           id="task-form-thread"

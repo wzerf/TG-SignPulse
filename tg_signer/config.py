@@ -276,8 +276,8 @@ class ClickButtonByCalculationProblemAction(SignAction):
 
 class KeywordNotifyAction(SignAction):
     action: Literal[SupportAction.KEYWORD_NOTIFY] = SupportAction.KEYWORD_NOTIFY
-    keywords: List[str]
-    match_mode: Literal["contains", "exact", "regex"] = "contains"
+    keywords: List[str] = Field(default_factory=list)
+    match_mode: Literal["contains", "exact", "regex", "any", "all"] = "contains"
     ignore_case: bool = True
     # 默认忽略自己发送的消息，避免自动回复/后续动作死循环
     ignore_self: bool = True

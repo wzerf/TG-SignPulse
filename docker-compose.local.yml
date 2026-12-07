@@ -1,0 +1,57 @@
+# 本地开发用 Compose：直接构建当前工作区的 Dockerfile，并使用本地镜像。
+#
+# 常用命令：
+#   docker compose -f docker-compose.local.yml up -d --build
+#   docker compose -f docker-compose.local.yml logs -f
+#   docker compose -f docker-compose.local.yml down
+#
+# 默认访问地址：http://127.0.0.1:18080
+# 如需改回 8080，在项目根目录 .env 写入：
+#   TG_SIGNPULSE_HOST_PORT=8080
+#
+# 默认使用命名卷 tg-signpulse-local-data，避免 Windows 下 ./data 绑定挂载的
+# /data 权限问题；如果想直接查看/备份数据，可改成：
+#   - ./data:/data
+#
+# APP_SECRET_KEY / ADMIN_PASSWORD 可在项目根目录 .env 中覆盖；
+# 未设置时使用下面的开发默认值。
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tg-signpulse:local
+    container_name: tg-signpulse-local
+    ports:
+      # 本机 8080 常被其他服务占用；默认映射到 18080，可用 .env 覆盖。
+      - "${TG_SIGNPULSE_HOST_PORT:-18080}:8080"
+    environment:
+      - PORT=8080
+      - APP_DATA_DIR=/data
+      - TZ=${TZ:-Asia/Shanghai}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - APP_LEGACY_TASKS_READONLY=1
+      - APP_SCHEDULER_LOCK=1
+      - APP_SECRET_KEY=${APP_SECRET_KEY:-dev-secret-change-me}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-admin123456}
+      - ENABLE_API_DOCS=${ENABLE_API_DOCS:-1}
+    volumes:
+      - tg-signpulse-local-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    init: true
+    restart: unless-stopped
+
+volumes:
+  tg-signpulse-local-data:

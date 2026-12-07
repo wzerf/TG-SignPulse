@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from backend.services.keyword_monitor import (
+    ALL_CHATS_CHAT_ID,
     KeywordMonitorRule,
     KeywordMonitorService,
 )
@@ -282,3 +283,55 @@ async def test_push_failure_rule_log_is_sanitized(tmp_path: Path, monkeypatch):
     logs = service.get_task_logs("listen_a", "acc")
     assert any("关键词命中通知推送失败" in line for line in logs)
     assert all(bark_key not in line for line in logs)
+
+
+@pytest.mark.asyncio
+async def test_on_message_all_chats_rule_matches_any_chat(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(runtime_mod, "settings", _FakeSettings(tmp_path))
+    monkeypatch.setattr(
+        "backend.services.config.get_config_service", lambda: _FakeConfig()
+    )
+    hit_recorder = MagicMock()
+    monkeypatch.setattr(
+        "backend.services.keyword_monitor.hits.record_keyword_hit", hit_recorder
+    )
+    push = AsyncMock()
+    monkeypatch.setattr(runtime_mod, "send_keyword_push", push)
+
+    service = KeywordMonitorService()
+    service._rules = [_make_rule(chat_id=ALL_CHATS_CHAT_ID)]
+
+    await service._on_message(
+        "acc", MagicMock(), _make_message(text="hello code", id=101, chat_id=1001)
+    )
+
+    assert push.call_count == 1
+    assert hit_recorder.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_on_message_specific_chat_overrides_all_chats(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(runtime_mod, "settings", _FakeSettings(tmp_path))
+    monkeypatch.setattr(
+        "backend.services.config.get_config_service", lambda: _FakeConfig()
+    )
+    monkeypatch.setattr(
+        "backend.services.keyword_monitor.hits.record_keyword_hit", MagicMock()
+    )
+    push = AsyncMock()
+    monkeypatch.setattr(runtime_mod, "send_keyword_push", push)
+
+    service = KeywordMonitorService()
+    service._rules = [
+        _make_rule(chat_id=ALL_CHATS_CHAT_ID),
+        _make_rule(chat_id=1001),
+    ]
+
+    await service._on_message(
+        "acc", MagicMock(), _make_message(text="hello code", id=101, chat_id=1001)
+    )
+
+    # 同一任务同时配置「所有会话」和具体会话时，只执行具体会话规则一次
+    assert push.call_count == 1

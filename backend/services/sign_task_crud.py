@@ -177,6 +177,37 @@ def _validate_chats_regex_safety(chats: Optional[List[Dict[str, Any]]]) -> None:
             _check_graph_regex(flow_graph, set())
 
 
+def _validate_all_chats_targets(
+    chats: Optional[List[Dict[str, Any]]],
+    execution_mode: Optional[str],
+) -> None:
+    """「所有会话」是关键词监听专用目标，且不能与其他会话混用。"""
+    if not chats:
+        return
+
+    from backend.services.keyword_monitor.rules import ALL_CHATS_CHAT_ID
+
+    has_all_chats = False
+    valid_targets = 0
+    for chat in chats:
+        if not isinstance(chat, dict):
+            continue
+        try:
+            chat_id = int(chat.get("chat_id"))
+        except (TypeError, ValueError):
+            continue
+        valid_targets += 1
+        if chat_id == ALL_CHATS_CHAT_ID:
+            has_all_chats = True
+
+    if not has_all_chats:
+        return
+    if execution_mode != "listen":
+        raise ValueError("「所有会话」仅支持关键词监听任务")
+    if valid_targets > 1:
+        raise ValueError("「所有会话」不能与其他目标会话同时选择")
+
+
 def _validate_chats_workflow(
     chats: Optional[List[Dict[str, Any]]],
     task_engine: Optional[str] = None,
@@ -435,6 +466,7 @@ class SignTaskCrudMixin:
         task_name = validate_storage_name(task_name, field_name="task_name")
         _validate_chats_regex_safety(chats)
         _validate_chats_workflow(chats, task_engine=execution_engine)
+        _validate_all_chats_targets(chats, execution_mode)
         target_accounts = self._normalize_account_names(account_names, account_name)
         if not target_accounts:
             raise ValueError("必须指定至少一个账号名称")
@@ -822,6 +854,7 @@ class SignTaskCrudMixin:
         next_execution_engine = fields.get("execution_engine")
         # 校验最终合并后的 chats 与 execution_engine，确保沿用已有 chats 但将引擎改回 v3 时被前置拦截
         _validate_chats_workflow(next_chats, task_engine=next_execution_engine)
+        _validate_all_chats_targets(next_chats, next_execution_mode)
         schedule_plan = resolve_schedule_plan(
             next_execution_mode,
             sign_at=next_sign_at,

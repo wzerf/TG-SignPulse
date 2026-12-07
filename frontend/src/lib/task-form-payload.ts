@@ -128,14 +128,17 @@ export function buildListenAction(
   >,
   continueActions: BuiltAction[],
 ): BuiltAction {
-  const kw = input.listenerKeywords
-    .split('\n')
-    .map((k: string) => k.trim())
-    .filter(Boolean)
+  const matchMode = input.listenerMatchMode || 'contains'
+  const kw = matchMode === 'any'
+    ? []
+    : input.listenerKeywords
+      .split('\n')
+      .map((k: string) => k.trim())
+      .filter(Boolean)
   const la: BuiltAction = {
     action: 8,
     keywords: kw,
-    match_mode: input.listenerMatchMode,
+    match_mode: matchMode,
     push_channel: input.listenerPushChannel,
     ignore_self: input.listenerIgnoreSelf,
   }

@@ -7,7 +7,7 @@ import { getAuthToken } from '../../lib/api/core'
 import type { CreateSignTaskRequest, SignTask } from '../../lib/api'
 import { useI18n } from '../../composables/useI18n'
 import { useToast } from '../../composables/useToast'
-import { getLocalizedErrorMessage } from '../../lib/types'
+import { ALL_CHATS_CHAT_ID, getLocalizedErrorMessage } from '../../lib/types'
 import { buildSignTaskFromTemplate, getTemplateById } from '../../lib/task-templates'
 
 const { t } = useI18n()
@@ -113,6 +113,13 @@ const handleSave = async () => {
   })
   if (!validChats.length) {
     error.value = t('taskModal.needChat')
+    return
+  }
+  if (
+    validChats.some((c) => Number(c.chat_id) === ALL_CHATS_CHAT_ID) &&
+    validChats.length > 1
+  ) {
+    error.value = t('taskForm.allChatsExclusive')
     return
   }
 

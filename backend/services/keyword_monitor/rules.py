@@ -11,7 +11,7 @@ import re
 import signal
 import threading
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Union
 
 from backend.core.config import get_settings
 from tg_signer.compat import (
@@ -35,6 +35,17 @@ class TerminalAIActionError(Exception):
 # 模块级别变量
 logger = logging.getLogger("backend.keyword_monitor")
 settings = get_settings()
+
+# 特殊 chat_id：监听该账号下的所有会话（仅关键词监听任务使用）。
+# Telegram 真实 chat_id 不会为 -1，因此不会与普通会话冲突。
+ALL_CHATS_CHAT_ID = -1
+ALL_CHATS_NAME = "所有会话"
+
+# 匹配方式「任意消息」：不校验关键词，所有文本/图片说明消息都命中。
+ANY_MATCH_MODE = "any"
+# `all` 是旧文档/CLI 的写法，作为 `any` 的兼容别名。
+ANY_MATCH_MODES = frozenset({"any", "all"})
+ANY_MESSAGE_KEYWORD = "任意消息"
 
 DEFAULT_CONTINUE_TIMEOUT = 25
 DEFAULT_HISTORY_LIMIT = 10
@@ -124,6 +135,12 @@ def regex_match_deadline(seconds: float = _REGEX_MATCH_DEADLINE_SECONDS):
 __all__ = [
     "TerminalAIActionError",
     "KeywordMonitorRule",
+    "ALL_CHATS_CHAT_ID",
+    "ALL_CHATS_NAME",
+    "ANY_MATCH_MODE",
+    "ANY_MATCH_MODES",
+    "ANY_MESSAGE_KEYWORD",
+    "select_rules_for_message",
     "is_unsafe_keyword_regex",
     "regex_match_deadline",
     "DEFAULT_CONTINUE_TIMEOUT",
@@ -148,6 +165,42 @@ class KeywordMonitorRule:
     message_thread_id: Optional[int]
     sender_filter: Optional[List[str]]
     action: Dict[str, Any]
+
+
+def select_rules_for_message(
+    rules: Iterable[KeywordMonitorRule],
+    *,
+    account_name: str,
+    chat_id: int,
+) -> List[KeywordMonitorRule]:
+    """选择当前消息命中的规则，支持 ``ALL_CHATS_CHAT_ID`` 通配。
+
+    同一任务同时配置了「具体会话」和「所有会话」时，具体会话优先，
+    避免同一条消息触发两次相同任务。
+    """
+    candidates = [
+        rule
+        for rule in rules
+        if rule.account_name == account_name
+        and (rule.chat_id == chat_id or rule.chat_id == ALL_CHATS_CHAT_ID)
+    ]
+    if not candidates:
+        return []
+
+    by_task: Dict[str, List[KeywordMonitorRule]] = {}
+    for rule in candidates:
+        by_task.setdefault(rule.task_name, []).append(rule)
+
+    selected: List[KeywordMonitorRule] = []
+    for task_rules in by_task.values():
+        specific = [rule for rule in task_rules if rule.chat_id == chat_id]
+        if specific:
+            selected.extend(specific)
+        else:
+            selected.extend(
+                rule for rule in task_rules if rule.chat_id == ALL_CHATS_CHAT_ID
+            )
+    return selected
 
 
 def _parse_keywords(value: Any, *, split_commas: bool = True) -> List[str]:
@@ -234,14 +287,20 @@ def _match_all_keyword_values(action: Dict[str, Any], text: str) -> List[str]:
     正则分支受双重保护：文本先截断到 _MAX_MATCH_TEXT_CHARS，
     匹配过程置于 regex_match_deadline 之内，超时按未命中处理而非挂起。
     """
+    if not text:
+        return []
+
+    mode = (action.get("match_mode") or "contains").strip()
+    if mode in ANY_MATCH_MODES:
+        return [ANY_MESSAGE_KEYWORD]
+
     keywords = _parse_keywords(
         action.get("keywords"),
         split_commas=_keyword_split_commas(action),
     )
-    if not keywords or not text:
+    if not keywords:
         return []
 
-    mode = (action.get("match_mode") or "contains").strip()
     ignore_case = bool(action.get("ignore_case", True))
     # 截断在上：即使 lower 后的长度略有变化，也保证正则运算的输入有界
     haystack = (text.lower() if ignore_case else text)[:_MAX_MATCH_TEXT_CHARS]

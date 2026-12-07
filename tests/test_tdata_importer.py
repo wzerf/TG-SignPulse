@@ -9,6 +9,7 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -32,6 +33,33 @@ def _create_sample_tdata_zip(nested: bool = True) -> bytes:
         zf.writestr(f"{prefix}key_datas", b"MOCK_KEY_DATAS_CONTENT")
         zf.writestr(f"{prefix}D87FB34684DE168D/data", b"MOCK_DATA_CONTENT")
     return buf.getvalue()
+
+
+def _fake_tdesktop(
+    auth_key: bytes = b"K" * 256,
+    dc_id: int = 2,
+    user_id: int = 123456,
+    loaded: bool = True,
+):
+    account = SimpleNamespace(
+        UserId=user_id,
+        authKey=SimpleNamespace(key=auth_key, dcId=dc_id),
+    )
+    return SimpleNamespace(
+        mainAccount=account,
+        accounts=[account],
+        isLoaded=lambda: loaded,
+    )
+
+
+def _patch_fake_opentele(tdesktop_cls) -> object:
+    td_module = MagicMock()
+    td_module.TDesktop = tdesktop_cls
+    opentele_module = MagicMock()
+    opentele_module.td = td_module
+    return patch.dict(
+        sys.modules, {"opentele": opentele_module, "opentele.td": td_module}
+    )
 
 
 class TestTDataDetectionAndExtraction:
@@ -131,10 +159,10 @@ class TestTDataConversionAndCleanup:
         with patch.dict(sys.modules, {"opentele": None, "opentele.td": None}):
             with pytest.raises(RuntimeError) as exc_info:
                 convert_tdata_to_session("test_account", tdata_dir, session_dir)
-            assert (
-                "TDATA_CONVERTER_UNAVAILABLE: Optional dependency 'opentele' is not installed"
-                in str(exc_info.value)
-            )
+            message = str(exc_info.value)
+            assert "TDATA_CONVERTER_UNAVAILABLE" in message
+            assert "opentele-ng" in message
+            assert "tg-signer[tdata]" in message
 
     @pytest.mark.asyncio
     async def test_tdata_import_cleans_up_temp_dir_on_success_or_failure(
@@ -166,6 +194,79 @@ class TestTDataConversionAndCleanup:
         # The temporary directory must be thoroughly removed
         assert not created_temp_dirs[0].exists()
 
+    def test_convert_tdata_writes_pyrogram_session(self, tmp_path: Path):
+        tdata_dir = tmp_path / "tdata"
+        tdata_dir.mkdir()
+        (tdata_dir / "key_datas").write_bytes(b"mock")
+        session_dir = tmp_path / "sessions"
+        session_dir.mkdir()
+
+        tdesktop_cls = MagicMock(return_value=_fake_tdesktop())
+
+        with _patch_fake_opentele(tdesktop_cls):
+            session_file = convert_tdata_to_session("test_acc", tdata_dir, session_dir)
+
+        assert session_file == session_dir.resolve() / "test_acc.session"
+        tdesktop_cls.assert_called_once_with(
+            basePath=str(tdata_dir.resolve()), passcode=None
+        )
+
+        conn = sqlite3.connect(session_file)
+        try:
+            row = conn.execute(
+                "SELECT dc_id, auth_key, user_id FROM sessions"
+            ).fetchone()
+        finally:
+            conn.close()
+
+        assert row is not None
+        assert row[0] == 2
+        assert row[1] == b"K" * 256
+        assert row[2] == 123456
+
+    def test_convert_tdata_uses_first_account_without_main_account(
+        self, tmp_path: Path
+    ):
+        tdata_dir = tmp_path / "tdata"
+        tdata_dir.mkdir()
+        (tdata_dir / "key_datas").write_bytes(b"mock")
+        session_dir = tmp_path / "sessions"
+        session_dir.mkdir()
+
+        td = _fake_tdesktop(auth_key=b"A" * 256, dc_id=5, user_id=777)
+        td.mainAccount = None
+        tdesktop_cls = MagicMock(return_value=td)
+
+        with _patch_fake_opentele(tdesktop_cls):
+            session_file = convert_tdata_to_session("test_acc", tdata_dir, session_dir)
+
+        conn = sqlite3.connect(session_file)
+        try:
+            dc_id, auth_key, user_id = conn.execute(
+                "SELECT dc_id, auth_key, user_id FROM sessions"
+            ).fetchone()
+        finally:
+            conn.close()
+
+        assert dc_id == 5
+        assert auth_key == b"A" * 256
+        assert user_id == 777
+
+    def test_convert_tdata_rejects_missing_auth_key(self, tmp_path: Path):
+        tdata_dir = tmp_path / "tdata"
+        tdata_dir.mkdir()
+        (tdata_dir / "key_datas").write_bytes(b"mock")
+        session_dir = tmp_path / "sessions"
+        session_dir.mkdir()
+
+        td = _fake_tdesktop()
+        td.mainAccount.authKey = None
+        tdesktop_cls = MagicMock(return_value=td)
+
+        with _patch_fake_opentele(tdesktop_cls):
+            with pytest.raises(RuntimeError, match="TDATA_CONVERSION_FAILED"):
+                convert_tdata_to_session("test_acc", tdata_dir, session_dir)
+
     def test_convert_tdata_password_handling(self, tmp_path: Path):
         tdata_dir = tmp_path / "tdata"
         tdata_dir.mkdir()
@@ -173,42 +274,43 @@ class TestTDataConversionAndCleanup:
         session_dir = tmp_path / "sessions"
         session_dir.mkdir()
 
-        # Mock opentele with password required
-        mock_opentele = MagicMock()
-        mock_td_module = MagicMock()
-        mock_opentele.td = mock_td_module
-
-        # 1. Password required error
         class MockPasscodeNeeded(Exception):
             pass
 
-        mock_td_module.TData.Create.side_effect = MockPasscodeNeeded(
-            "Passcode is needed to decrypt"
+        tdesktop_cls = MagicMock(
+            side_effect=MockPasscodeNeeded("Passcode is needed to decrypt")
         )
-
-        with patch.dict(
-            sys.modules, {"opentele": mock_opentele, "opentele.td": mock_td_module}
-        ):
+        with _patch_fake_opentele(tdesktop_cls):
             with pytest.raises(ValueError, match="TDATA_PASSWORD_REQUIRED"):
                 convert_tdata_to_session(
                     "test_acc", tdata_dir, session_dir, password=None
                 )
 
-        # 2. Password invalid error
         class MockWrongPasscode(Exception):
             pass
 
-        mock_td_module.TData.Create.side_effect = MockWrongPasscode(
-            "Wrong passcode provided"
+        tdesktop_cls = MagicMock(
+            side_effect=MockWrongPasscode("Wrong passcode provided")
         )
-
-        with patch.dict(
-            sys.modules, {"opentele": mock_opentele, "opentele.td": mock_td_module}
-        ):
+        with _patch_fake_opentele(tdesktop_cls):
             with pytest.raises(ValueError, match="TDATA_PASSWORD_INVALID"):
                 convert_tdata_to_session(
                     "test_acc", tdata_dir, session_dir, password="wrong_pass"
                 )
+
+    def test_convert_tdata_wraps_unexpected_parser_error(self, tmp_path: Path):
+        tdata_dir = tmp_path / "tdata"
+        tdata_dir.mkdir()
+        (tdata_dir / "key_datas").write_bytes(b"mock")
+        session_dir = tmp_path / "sessions"
+        session_dir.mkdir()
+
+        tdesktop_cls = MagicMock(
+            side_effect=ValueError("Invalid checksum in file key_datas")
+        )
+        with _patch_fake_opentele(tdesktop_cls):
+            with pytest.raises(RuntimeError, match="TDATA_CONVERSION_FAILED"):
+                convert_tdata_to_session("test_acc", tdata_dir, session_dir)
 
 
 class TestTDataApiEndpoints:
