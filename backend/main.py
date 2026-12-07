@@ -373,17 +373,28 @@ async def serve_spa(full_path: str):
     # 检查是否是静态文件请求（带路径遍历防护）
     file_path = _resolve_web_file(full_path)
     if file_path is not None:
-        return FileResponse(file_path)
+        # Mutable app shell / service worker must be revalidated on navigation.
+        headers = (
+            {"Cache-Control": "no-cache, must-revalidate"}
+            if file_path.suffix == ".html"
+            or file_path.name in {"sw.js", "registerSW.js", "manifest.webmanifest"}
+            else None
+        )
+        return FileResponse(file_path, headers=headers)
 
     # 尝试添加 .html 后缀
     html_path = _resolve_web_file(f"{full_path}.html")
     if html_path is not None:
-        return FileResponse(html_path)
+        return FileResponse(
+            html_path, headers={"Cache-Control": "no-cache, must-revalidate"}
+        )
 
     # 否则返回 index.html（SPA 路由）
     index_path = web_dir / "index.html"
     if index_path.exists():
-        return FileResponse(index_path)
+        return FileResponse(
+            index_path, headers={"Cache-Control": "no-cache, must-revalidate"}
+        )
 
     # 如果 index.html 也不存在，开发模式下重定向到前端开发服务器，生产环境返回 404
     if os.getenv("FRONTEND_DEV_SERVER_URL"):

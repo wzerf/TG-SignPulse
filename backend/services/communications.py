@@ -13,10 +13,35 @@ from fastapi import HTTPException
 from backend.services.telegram import get_telegram_service
 from backend.utils.account_locks import get_account_lock
 from backend.utils.names import validate_storage_name
-from backend.utils.tg_session import get_global_semaphore
+from backend.utils.tg_session import (
+    get_account_status,
+    get_global_semaphore,
+    set_account_status,
+)
+from tg_signer.compat import is_session_invalid_error
 
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
 _media_upload_semaphore = asyncio.Semaphore(2)
+
+
+def _require_valid_session(account: str) -> None:
+    status = get_account_status(account)
+    if status.get("needs_relogin") and status.get("code") in {
+        "AUTH_KEY_DUPLICATED",
+        "ACCOUNT_SESSION_INVALID",
+    }:
+        raise HTTPException(409, status["code"])
+
+
+def _session_error_code(exc: Exception) -> str | None:
+    if (
+        "AUTH_KEY_DUPLICATED" in str(exc).upper()
+        or getattr(exc, "ID", None) == "AUTH_KEY_DUPLICATED"
+    ):
+        return "AUTH_KEY_DUPLICATED"
+    if is_session_invalid_error(exc):
+        return "ACCOUNT_SESSION_INVALID"
+    return None
 
 
 def peer_id(value: str) -> int | str:
@@ -48,15 +73,34 @@ def checked_account(account: str):
 async def _client_for_account(service: Any, account: str):
     # 与签到、设备及账号修改共用锁和带引用计数的 Client。
     try:
+        _require_valid_session(account)
         await service.verify_account_proxy(account)
         async with get_account_lock(account):
+            _require_valid_session(account)
             # Match the established account-lock -> global Telegram permit order.
             async with get_global_semaphore():
                 # Waiting or canceled requests must not retain an unstarted
                 # client in the shared client cache.
-                client, _ = service._build_account_client(account, no_updates=True)
-                async with client:
-                    yield client
+                try:
+                    client, _ = service._build_account_client(account, no_updates=True)
+                    async with client:
+                        yield client
+                except HTTPException:
+                    raise
+                except Exception as exc:
+                    code = _session_error_code(exc)
+                    if code:
+                        # Telegram has revoked this authorization. Do not retry or
+                        # delete the account/session artifacts automatically.
+                        set_account_status(
+                            account,
+                            status="invalid",
+                            message=code,
+                            code=code,
+                            needs_relogin=True,
+                        )
+                        raise HTTPException(409, code) from None
+                    raise
     except HTTPException:
         raise
     except Exception as exc:

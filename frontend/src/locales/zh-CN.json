@@ -701,7 +701,10 @@
     "cacheCleared": "聊天缓存已超过 5 MB，已强制清理。请缩小搜索范围后重试。",
     "deleteMessage": "删除消息",
     "deleteMessageConfirm": "从 Telegram 删除此消息？此操作无法撤销。",
-    "attachmentTooLarge": "附件不能超过 20 MB"
+    "attachmentTooLarge": "附件不能超过 20 MB",
+    "sessionExpired": "账号会话已失效",
+    "sessionExpiredDesc": "Telegram 已拒绝当前授权（可能是同一会话在别处登录或被吊销）。为避免误删账号，系统不会自动清除会话文件。",
+    "reloginNow": "去重新登录"
   },
   "settings": {
     "general": "通用设置",

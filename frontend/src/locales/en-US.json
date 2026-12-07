@@ -701,7 +701,10 @@
     "cacheCleared": "Chat cache exceeded 5 MB and was cleared. Narrow your search and try again.",
     "deleteMessage": "Delete message",
     "deleteMessageConfirm": "Delete this message from Telegram? This cannot be undone.",
-    "attachmentTooLarge": "Attachments must be 20 MB or smaller"
+    "attachmentTooLarge": "Attachments must be 20 MB or smaller",
+    "sessionExpired": "Account session expired",
+    "sessionExpiredDesc": "Telegram rejected this authorization (the same session may have been used elsewhere or revoked). The session file is kept so the account is not deleted automatically.",
+    "reloginNow": "Re-login"
   },
   "settings": {
     "general": "General Settings",

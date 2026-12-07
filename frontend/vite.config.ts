@@ -8,6 +8,7 @@ export default defineConfig({
     vue(),
     VitePWA({
       registerType: 'autoUpdate',
+      injectRegister: null,
       includeAssets: ['favicon.svg'],
       manifest: {
         name: 'TG-SignPulse',
@@ -34,8 +35,16 @@ export default defineConfig({
         ]
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
+        // The route table changes across releases. Never serve a precached
+        // index.html to online navigations (it can reference a removed build).
+        globPatterns: ['**/*.{js,css,ico,png,svg}'],
+        navigateFallback: null,
+        cleanupOutdatedCaches: true,
         runtimeCaching: [
+          {
+            urlPattern: ({ request }) => request.mode === 'navigate',
+            handler: 'NetworkOnly',
+          },
           {
             // 仅缓存常规 GET API；排除鉴权/SSE 流/运行时状态/命中记录等
             // 敏感或动态数据，避免令牌过期后的旧响应与流式响应被缓存

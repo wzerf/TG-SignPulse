@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch, onMounted, onUnmounted } from 'vue'
 import { Search, RefreshCw, Send, Paperclip, ArrowLeft, Archive, CheckCheck, Pencil, Trash2, Reply, Download, ShieldCheck, Copy, Check, Users, MessageSquare } from 'lucide-vue-next'
+import { useRouter } from 'vue-router'
 import { usePanelAccount, errorText } from '../composables/usePanelAccount'
 import { useConfirm } from '../composables/useConfirm'
 import { useToast } from '../composables/useToast'
@@ -14,12 +15,33 @@ import { getGlobalSettings, saveGlobalSettings } from '../lib/api/settings'
 import { listAccountOfficialMessages, type OfficialMessageInfo } from '../lib/api/accounts'
 import { getAuthToken } from '../lib/api/core'
 import { formatDateTime } from '../lib/datetime'
+import { getErrorCode } from '../lib/types'
 import { useI18n } from '../composables/useI18n'
 
 const { store, account, error } = usePanelAccount()
 const { confirm } = useConfirm()
 const toast = useToast()
 const { t, locale } = useI18n()
+const router = useRouter()
+const sessionInvalid = ref(false)
+
+function showError(cause: unknown) {
+  const code = getErrorCode(cause)
+  if (code === 'AUTH_KEY_DUPLICATED' || code === 'ACCOUNT_SESSION_INVALID') {
+    sessionInvalid.value = true
+    error.value = ''
+    ++generation; ++messageGeneration; ++officialGeneration
+    dialogs.value = []; messages.value = []; officialMessages.value = []; selected.value = null
+    loading.value = false; officialLoading.value = false
+    chatAvatarCache.clear()
+    return
+  }
+  error.value = errorText(cause)
+}
+
+function goRelogin() {
+  void router.push({ name: 'accounts', query: { account: account.value } })
+}
 
 const copiedCode = ref('')
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
@@ -76,12 +98,13 @@ async function loadOfficialMessages() {
   const gen = ++officialGeneration
   officialMessages.value = []
   if (!active || !acc || enabled.value) return
+  if (sessionInvalid.value) return
   officialLoading.value = true
   try {
     const response = await listAccountOfficialMessages(getAuthToken(), acc, 20)
     if (gen === officialGeneration && !enabled.value && account.value === acc) officialMessages.value = response.messages
   } catch (cause) {
-    if (gen === officialGeneration) error.value = errorText(cause)
+    if (gen === officialGeneration) showError(cause)
   } finally {
     if (gen === officialGeneration) officialLoading.value = false
   }
@@ -97,7 +120,7 @@ async function toggleChatCenter() {
     if (active && result.success) setChatCenterEnabled(next)
     else if (active) error.value = result.message
   }
-  catch (cause) { error.value = errorText(cause) }
+  catch (cause) { showError(cause) }
   finally { settingsBusy.value = false }
 }
 
@@ -141,6 +164,7 @@ onMounted(async () => {
 
 const dialogs = ref<Dialog[]>([]), messages = ref<Message[]>([]), selected = ref<Dialog | null>(null), query = ref(''), archived = ref(false), text = ref(''), busy = ref(false), loading = ref(false), moreDialogs = ref(false), moreMessages = ref(false), reply = ref<Message | null>(null), editing = ref<Message | null>(null), file = ref<File | null>(null), fileInput = ref<HTMLInputElement | null>(null)
 let generation = 0, messageGeneration = 0, nextOffset = 0, before = 0, timer: ReturnType<typeof setTimeout> | undefined
+watch(account, () => { sessionInvalid.value = false }, { flush: 'sync' })
 const kind = ref<DialogKind>('all')
 const dialogKinds: { value: DialogKind; label: string }[] = [
   { value: 'all', label: 'chats.allConversations' },
@@ -167,6 +191,7 @@ async function loadDialogs(append = false) {
   const gen = ++generation
   loading.value = true
   error.value = ''
+  sessionInvalid.value = false
   try {
     const page = await listDialogs(account.value, query.value, append ? nextOffset : 0, archived.value, kind.value)
     if (gen !== generation) return
@@ -175,7 +200,7 @@ async function loadDialogs(append = false) {
     moreDialogs.value = page.has_more
     enforceMemoryLimit()
   } catch (e) {
-    if (gen === generation) error.value = errorText(e)
+    if (gen === generation) showError(e)
   } finally {
     if (gen === generation) loading.value = false
   }
@@ -193,7 +218,7 @@ async function loadMessages(older = false) {
     moreMessages.value = page.has_more
     enforceMemoryLimit()
   } catch (e) {
-    if (gen === messageGeneration) error.value = errorText(e)
+    if (gen === messageGeneration) showError(e)
   }
 }
 
@@ -273,7 +298,7 @@ async function submit() {
       await loadMessages()
     }
     if (active && account.value === acc) await loadDialogs()
-  } catch (cause) { if (ownsSelection()) error.value = errorText(cause) }
+  } catch (cause) { if (ownsSelection()) showError(cause) }
   finally { if (active) busy.value = false }
 }
 
@@ -285,7 +310,7 @@ async function remove(message: Message) {
   try {
     await deleteMessage(acc, chat, message.id)
     if (ownsSelection()) await loadMessages()
-  } catch (cause) { if (ownsSelection()) error.value = errorText(cause) }
+  } catch (cause) { if (ownsSelection()) showError(cause) }
 }
 
 async function action(value: string) {
@@ -297,7 +322,7 @@ async function action(value: string) {
     if (!active || account.value !== acc) return
     await loadDialogs()
     if (ownsSelection() && (value === 'archive' || value === 'unarchive')) selected.value = null
-  } catch (cause) { if (ownsSelection()) error.value = errorText(cause) }
+  } catch (cause) { if (ownsSelection()) showError(cause) }
 }
 
 async function download(message: Message) {
@@ -307,7 +332,7 @@ async function download(message: Message) {
     const blob = await downloadMedia(acc, message.chat_id, message.id)
     if (!active || account.value !== acc || selected.value?.id !== chat) return
     downloadBlob(blob, `telegram-${message.id}`)
-  } catch (e) { if (active && account.value === acc && selected.value?.id === chat) error.value = errorText(e) }
+  } catch (e) { if (active && account.value === acc && selected.value?.id === chat) showError(e) }
 }
 
 function selectFile(event: Event) {
@@ -353,7 +378,20 @@ function selectFile(event: Event) {
     </header>
 
     <p v-if="error" class="panel-error" role="alert">{{ error }}</p>
-    <div v-if="!settingsReady" class="panel-card panel-empty" role="status">{{ t('chats.checkingSettings') }}</div>
+    <div v-if="sessionInvalid" class="panel-card chat-session-blocked" role="alert">
+      <div class="chat-session-blocked-icon" aria-hidden="true"><ShieldCheck :size="22" /></div>
+      <div class="min-w-0 flex-1">
+        <h3>{{ t('chats.sessionExpired') }}</h3>
+        <p class="panel-muted mt-1">{{ t('chats.sessionExpiredDesc') }}</p>
+        <select v-if="store.accounts.length > 1" class="panel-input mt-3" v-model="account" :aria-label="t('chats.chooseAccount')">
+          <option v-for="item in store.accounts" :key="item.name" :value="item.name">{{ item.name }}</option>
+        </select>
+      </div>
+      <button type="button" class="panel-button primary shrink-0" @click="goRelogin">
+        {{ t('chats.reloginNow') }}
+      </button>
+    </div>
+    <div v-else-if="!settingsReady" class="panel-card panel-empty" role="status">{{ t('chats.checkingSettings') }}</div>
 
     <!-- Mode 1: Re-Architected 2-Column 777000 Official Verification Inbox -->
     <section v-else-if="!enabled" class="verify-inbox" :aria-label="t('chats.officialMessages')">

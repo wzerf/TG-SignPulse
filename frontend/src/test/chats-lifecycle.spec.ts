@@ -9,6 +9,8 @@ const api = vi.hoisted(() => ({
   listDialogs: vi.fn(), listMessages: vi.fn(), sendMessage: vi.fn(), uploadMedia: vi.fn(),
   downloadMedia: vi.fn(), editMessage: vi.fn(), deleteMessage: vi.fn(), dialogAction: vi.fn(),
 }))
+const router = vi.hoisted(() => ({ push: vi.fn() }))
+vi.mock('vue-router', () => ({ useRouter: () => router }))
 const state = { account: ref('alpha'), error: ref(''), store: { accounts: [{ name: 'alpha' }] } }
 vi.mock('../composables/usePanelAccount', () => ({ usePanelAccount: () => state, errorText: (error: unknown) => String(error) }))
 vi.mock('../lib/api/communications', () => api)
@@ -33,6 +35,7 @@ describe('chat page request ownership', () => {
     api.dialogAction.mockReset().mockResolvedValue({})
     api.sendMessage.mockReset().mockResolvedValue({})
     api.saveGlobalSettings.mockReset().mockResolvedValue({ success: true })
+    router.push.mockReset()
   })
 
   it('persists the switch and only fetches dialogs after enabling the chat center', async () => {
@@ -67,6 +70,18 @@ describe('chat page request ownership', () => {
       await flushPromises()
       expect(api.listDialogs).toHaveBeenLastCalledWith('alpha', '', 0, false, kind)
     }
+    wrapper.unmount()
+  })
+
+  it('replaces the empty conversation state with a relogin action when the session is revoked', async () => {
+    api.listDialogs.mockRejectedValueOnce(Object.assign(new Error('AUTH_KEY_DUPLICATED'), { code: 'AUTH_KEY_DUPLICATED' }))
+    const wrapper = mountChats()
+    await flushPromises()
+    expect(wrapper.find('.chat-session-blocked').exists()).toBe(true)
+    expect(wrapper.text()).toContain(i18n.global.t('chats.sessionExpired'))
+    expect(wrapper.text()).not.toContain(i18n.global.t('chats.noConversations'))
+    await wrapper.find('.chat-session-blocked button').trigger('click')
+    expect(router.push).toHaveBeenCalledWith({ name: 'accounts', query: { account: 'alpha' } })
     wrapper.unmount()
   })
 

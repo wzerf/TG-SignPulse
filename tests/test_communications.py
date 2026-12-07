@@ -1,6 +1,6 @@
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -34,6 +34,47 @@ def test_chat_routes_require_auth_and_enabled_setting(monkeypatch):
         assert response.headers["cache-control"] == "no-store"
         dialogs.assert_awaited_once_with("alpha", "", 0, 10, False, "groups")
         assert client.get(path, params={"limit": 101}).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_duplicated_auth_key_marks_account_invalid_without_deleting(monkeypatch):
+    class Duplicate(Exception):
+        ID = "AUTH_KEY_DUPLICATED"
+
+    class Client:
+        async def __aenter__(self):
+            raise Duplicate("AUTH_KEY_DUPLICATED")
+
+        async def __aexit__(self, *_args):
+            pass
+
+    service_stub = SimpleNamespace(
+        verify_account_proxy=AsyncMock(),
+        _build_account_client=lambda account, no_updates: (Client(), None),
+    )
+    status = Mock()
+    monkeypatch.setattr(service, "get_account_status", lambda account: {})
+    monkeypatch.setattr(service, "set_account_status", status)
+    monkeypatch.setattr(service, "get_account_lock", lambda account: AsyncMock())
+    monkeypatch.setattr(service, "get_global_semaphore", lambda: AsyncMock())
+    with pytest.raises(HTTPException) as exc:
+        async with service._client_for_account(service_stub, "alpha"):
+            pass
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "AUTH_KEY_DUPLICATED"
+    status.assert_called_once()
+    assert status.call_args.kwargs["needs_relogin"] is True
+
+
+def test_stored_revoked_session_short_circuits_chat_requests(monkeypatch):
+    monkeypatch.setattr(
+        service,
+        "get_account_status",
+        lambda account: {"needs_relogin": True, "code": "AUTH_KEY_DUPLICATED"},
+    )
+    with pytest.raises(HTTPException) as exc:
+        service._require_valid_session("alpha")
+    assert exc.value.status_code == 409
 
 
 @pytest.mark.asyncio

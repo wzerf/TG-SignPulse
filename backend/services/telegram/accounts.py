@@ -908,6 +908,26 @@ class TelegramAccountsMixin:
                     "checked_at": checked_at,
                     "needs_relogin": False,
                 }
+            if "AUTH_KEY_DUPLICATED" in err_upper:
+                # Another process/tool used the same session file. Telegram has
+                # revoked this AuthKey; require an explicit re-login instead of
+                # deleting the account and its data automatically.
+                set_account_status(
+                    account_name,
+                    status="invalid",
+                    message=err_text,
+                    code="AUTH_KEY_DUPLICATED",
+                    needs_relogin=True,
+                )
+                return {
+                    "account_name": account_name,
+                    "ok": False,
+                    "status": "invalid",
+                    "message": err_text,
+                    "code": "AUTH_KEY_DUPLICATED",
+                    "checked_at": checked_at,
+                    "needs_relogin": True,
+                }
             # 会话失效判定统一走 is_invalid_session_error，与任务执行路径同集合
             if is_invalid_session_error(e):
                 set_account_status(

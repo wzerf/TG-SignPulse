@@ -85,6 +85,17 @@
 .chats-mode-indicator { width: 7px; height: 7px; border-radius: 999px; background: var(--sp-text-muted); opacity: .45; }
 .chats-mode-toggle.is-on .chats-mode-indicator { background: #10b981; opacity: 1; }
 
+.chat-session-blocked { display: flex; align-items: center; gap: 14px; border-left: 4px solid var(--sp-danger); }
+.chat-session-blocked h3 { font-size: .95rem; font-weight: 700; }
+.chat-session-blocked-icon {
+  width: 42px; height: 42px; flex: none; border-radius: 12px; display: grid; place-items: center;
+  background: var(--sp-danger-soft); color: var(--sp-danger);
+}
+@media (max-width: 640px) {
+  .chat-session-blocked { align-items: flex-start; flex-wrap: wrap; }
+  .chat-session-blocked .panel-button { width: 100%; }
+}
+
 .verify-inbox {
   display: grid; grid-template-columns: 280px minmax(0, 1fr); min-height: 540px;
   background: var(--sp-surface-elevated); border: 1px solid var(--sp-border);
