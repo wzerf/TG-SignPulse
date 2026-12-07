@@ -1,11 +1,11 @@
 import { request, requestBlob, requestFormData, getAuthToken, MEDIUM_TIMEOUT_MS, LONG_TIMEOUT_MS } from './core'
-export interface Dialog { id: string; title: string; username?: string; type: string; unread_count: number; archived: boolean; last_message?: string; last_message_at?: string }
+export interface Dialog { id: string; title: string; username?: string; type: string; unread_count: number; archived: boolean; has_avatar?: boolean; last_message?: string; last_message_at?: string }
 export interface Message { id: number; chat_id: string; text: string; date: string; outgoing: boolean; sender_name: string; reply_to_message_id?: number; media_type?: string; has_media: boolean }
 export interface Page<T> { items: T[]; has_more: boolean; next_offset?: number; next_before_id?: number }
 export type DialogKind = 'all' | 'private' | 'groups' | 'channels'
 export const accountPath = (account: string) => `/communications/${encodeURIComponent(account)}`
 export const panelRequest = <T>(path: string, method = 'GET', data?: unknown) => request<T>(path, { method, ...(data === undefined ? {} : { body: JSON.stringify(data) }) }, getAuthToken(), MEDIUM_TIMEOUT_MS)
-export const listDialogs = (account: string, query = '', offset = 0, archived = false, kind: DialogKind = 'all') => panelRequest<Page<Dialog>>(`${accountPath(account)}/dialogs?${new URLSearchParams({ query, offset: String(offset), limit: '50', archived: String(archived), kind })}`)
+export const listDialogs = (account: string, query = '', offset = 0, archived = false, kind: DialogKind = 'all', force = false) => panelRequest<Page<Dialog>>(`${accountPath(account)}/dialogs?${new URLSearchParams({ query, offset: String(offset), limit: '50', archived: String(archived), kind, force: String(force) })}`)
 export const listMessages = (account: string, chat: string, before = 0) => panelRequest<Page<Message>>(`${accountPath(account)}/messages?${new URLSearchParams({chat_id: chat, before_id: String(before), limit: '50'})}`)
 export const chatAvatar = (account: string, chat: string) => requestBlob(`${accountPath(account)}/avatar/${encodeURIComponent(chat)}`, {}, getAuthToken(), MEDIUM_TIMEOUT_MS)
 export const sendMessage = (account: string, chat_id: string, text: string, reply_to_message_id?: number) => panelRequest<Message>(`${accountPath(account)}/messages`, 'POST', {chat_id, text, reply_to_message_id})

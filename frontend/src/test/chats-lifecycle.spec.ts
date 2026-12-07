@@ -48,7 +48,7 @@ describe('chat page request ownership', () => {
     await flushPromises()
     expect(api.saveGlobalSettings).toHaveBeenCalledWith(expect.any(String), { chat_center_enabled: true })
     expect(wrapper.find('.chat-frame').exists()).toBe(true)
-    expect(api.listDialogs).toHaveBeenCalledWith('alpha', '', 0, false, 'all')
+    expect(api.listDialogs).toHaveBeenCalledWith('alpha', '', 0, false, 'all', false)
     await wrapper.find('[role="switch"]').trigger('click')
     await flushPromises()
     expect(api.saveGlobalSettings).toHaveBeenLastCalledWith(expect.any(String), { chat_center_enabled: false })
@@ -68,8 +68,18 @@ describe('chat page request ownership', () => {
     for (const [index, kind] of [[1, 'private'], [2, 'groups'], [3, 'channels']] as const) {
       await wrapper.findAll('.chat-kind-tabs button')[index]!.trigger('click')
       await flushPromises()
-      expect(api.listDialogs).toHaveBeenLastCalledWith('alpha', '', 0, false, kind)
+      expect(api.listDialogs).toHaveBeenLastCalledWith('alpha', '', 0, false, kind, false)
     }
+    wrapper.unmount()
+  })
+
+  it('bypasses the short-lived backend snapshot on explicit refresh', async () => {
+    const wrapper = mountChats()
+    await flushPromises()
+    api.listDialogs.mockClear()
+    await wrapper.find(`button[aria-label="${i18n.global.t('chats.refreshConversations')}"]`).trigger('click')
+    await flushPromises()
+    expect(api.listDialogs).toHaveBeenCalledWith('alpha', '', 0, false, 'all', true)
     wrapper.unmount()
   })
 

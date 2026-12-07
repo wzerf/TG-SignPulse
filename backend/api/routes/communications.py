@@ -67,8 +67,9 @@ async def dialogs(
     limit: int = Query(50, ge=1, le=100),
     archived: bool = False,
     kind: Literal["all", "private", "groups", "channels"] = "all",
+    force: bool = False,
 ):
-    return await service.dialogs(account, query, offset, limit, archived, kind)
+    return await service.dialogs(account, query, offset, limit, archived, kind, force)
 
 
 @router.get("/{account}/messages")

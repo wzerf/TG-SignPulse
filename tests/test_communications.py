@@ -32,7 +32,7 @@ def test_chat_routes_require_auth_and_enabled_setting(monkeypatch):
         response = client.get(path, params={"kind": "groups", "limit": 10})
         assert response.status_code == 200
         assert response.headers["cache-control"] == "no-store"
-        dialogs.assert_awaited_once_with("alpha", "", 0, 10, False, "groups")
+        dialogs.assert_awaited_once_with("alpha", "", 0, 10, False, "groups", False)
         assert client.get(path, params={"limit": 101}).status_code == 422
 
 
@@ -116,11 +116,78 @@ async def test_dialog_filter_paginates_matching_types(monkeypatch, kind, expecte
         yield SimpleNamespace(get_dialogs=get_dialogs)
 
     monkeypatch.setattr(service, "account_client", account_client)
+    monkeypatch.setattr(service, "checked_account", lambda account: (None, account))
+    monkeypatch.setattr(service, "_require_valid_session", lambda account: None)
+    monkeypatch.setattr(service, "_account_identity", lambda account: ("alpha", "1"))
+    service._dialog_snapshots.clear()
     page = await service.dialogs("alpha", "example", 1, 1, True, kind)
     assert page["has_more"] is True
     assert page["next_offset"] == 2
     assert page["items"][0]["type"] == expected
     assert page["items"][0]["archived"] is True
+
+
+@pytest.mark.asyncio
+async def test_dialog_pages_reuse_snapshot_and_force_refresh_rescans(monkeypatch):
+    calls = 0
+
+    async def get_dialogs(**kwargs):
+        for index in range(120):
+            yield SimpleNamespace(
+                chat=SimpleNamespace(
+                    id=-1000000000000 - index,
+                    title=f"Chat {index}",
+                    type="group",
+                    photo=None,
+                ),
+                unread_messages_count=0,
+            )
+
+    @asynccontextmanager
+    async def account_client(account):
+        nonlocal calls
+        calls += 1
+        yield SimpleNamespace(get_dialogs=get_dialogs)
+
+    monkeypatch.setattr(service, "account_client", account_client)
+    monkeypatch.setattr(service, "checked_account", lambda account: (None, account))
+    monkeypatch.setattr(service, "_require_valid_session", lambda account: None)
+    monkeypatch.setattr(
+        service, "_account_identity", lambda account: ("cache-test", "1")
+    )
+    service._dialog_snapshots.clear()
+
+    first = await service.dialogs("cache-test", "", 0, 50, False, "all")
+    second = await service.dialogs("cache-test", "", 0, 50, False, "all")
+    filtered = await service.dialogs("cache-test", "", 0, 50, False, "groups")
+    assert calls == 1
+    assert len(first["items"]) == len(second["items"]) == len(filtered["items"]) == 50
+    assert first["has_more"] is True
+
+    await service.dialogs("cache-test", "", 0, 50, False, "all", True)
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_avatar_uses_dialog_photo_hint_without_get_chat(monkeypatch):
+    async def stream_media(photo_id):
+        assert photo_id == "photo-id"
+        yield b"jpeg"
+
+    client = SimpleNamespace(
+        stream_media=stream_media,
+        get_chat=AsyncMock(side_effect=AssertionError("unexpected get_chat")),
+    )
+
+    @asynccontextmanager
+    async def account_client(account):
+        yield client
+
+    monkeypatch.setattr(service, "account_client", account_client)
+    monkeypatch.setattr(service, "_account_identity", lambda account: ("avatar", "1"))
+    service._dialog_photos.clear()
+    service._dialog_photos.set(service._photo_key("avatar", "123"), "photo-id")
+    assert await service.download_chat_avatar("avatar", "123") == b"jpeg"
 
 
 @pytest.mark.asyncio

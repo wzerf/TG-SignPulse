@@ -186,14 +186,14 @@ function clearSelectedFile() {
   if (fileInput.value) fileInput.value.value = ''
 }
 
-async function loadDialogs(append = false) {
+async function loadDialogs(append = false, force = false) {
   if (!active || !enabled.value || !account.value) return
   const gen = ++generation
   loading.value = true
   error.value = ''
   sessionInvalid.value = false
   try {
-    const page = await listDialogs(account.value, query.value, append ? nextOffset : 0, archived.value, kind.value)
+    const page = await listDialogs(account.value, query.value, append ? nextOffset : 0, archived.value, kind.value, force)
     if (gen !== generation) return
     dialogs.value = append ? [...dialogs.value, ...page.items] : page.items
     nextOffset = page.next_offset ?? 0
@@ -297,7 +297,7 @@ async function submit() {
       text.value = ''; clearSelectedFile(); reply.value = null; editing.value = null
       await loadMessages()
     }
-    if (active && account.value === acc) await loadDialogs()
+    if (active && account.value === acc) await loadDialogs(false, true)
   } catch (cause) { if (ownsSelection()) showError(cause) }
   finally { if (active) busy.value = false }
 }
@@ -320,7 +320,7 @@ async function action(value: string) {
   try {
     await dialogAction(acc, chat, value)
     if (!active || account.value !== acc) return
-    await loadDialogs()
+    await loadDialogs(false, true)
     if (ownsSelection() && (value === 'archive' || value === 'unarchive')) selected.value = null
   } catch (cause) { if (ownsSelection()) showError(cause) }
 }
@@ -514,7 +514,7 @@ function selectFile(event: Event) {
         <div class="chat-list-toolbar">
           <div class="panel-row justify-between">
             <h2>{{ t('chats.conversations') }}</h2>
-            <button type="button" class="panel-button" :disabled="loading" :aria-label="t('chats.refreshConversations')" @click="loadDialogs()">
+            <button type="button" class="panel-button" :disabled="loading" :aria-label="t('chats.refreshConversations')" @click="loadDialogs(false, true)">
               <RefreshCw :size="16" :class="{ 'animate-spin': loading }" />
             </button>
           </div>
@@ -549,7 +549,7 @@ function selectFile(event: Event) {
         <p v-if="!account" class="panel-empty">{{ t('chats.loginAccountFirst') }}</p>
         <p v-else-if="!dialogs.length" class="panel-empty">{{ loading ? t('chats.loadingConversations') : t('chats.noConversations') }}</p>
         <button v-for="d in dialogs" :key="d.id" class="chat-dialog" :class="{ active: selected?.id === d.id }" @click="choose(d)">
-          <ChatAvatar :account="account" :chat-id="d.id" :name="d.title" />
+          <ChatAvatar :account="account" :chat-id="d.id" :name="d.title" :has-avatar="d.has_avatar" />
           <span class="min-w-0 flex-1">
             <strong class="block truncate">{{ d.title }}</strong>
             <span class="block truncate panel-muted">{{ d.last_message || dialogTypeLabel(d.type) }}</span>
@@ -567,7 +567,7 @@ function selectFile(event: Event) {
         <template v-if="selected">
           <header class="panel-row chat-heading">
             <button class="panel-button lg:hidden" :aria-label="t('chats.backToConversations')" @click="selected = null"><ArrowLeft :size="18" /></button>
-            <ChatAvatar :account="account" :chat-id="selected.id" :name="selected.title" />
+            <ChatAvatar :account="account" :chat-id="selected.id" :name="selected.title" :has-avatar="selected.has_avatar" />
             <div class="flex-1 min-w-0">
               <h2 class="truncate">{{ selected.title }}</h2>
               <p class="panel-muted text-sm">{{ dialogTypeLabel(selected.type) }} <span v-if="selected.username">· @{{ selected.username }}</span></p>

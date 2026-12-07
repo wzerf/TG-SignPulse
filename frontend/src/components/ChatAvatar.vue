@@ -3,7 +3,7 @@ import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { chatAvatar } from '../lib/api/communications'
 import { chatAvatarCache } from '../lib/chat-avatar-cache'
 
-const props = defineProps<{ account: string; chatId: string; name: string }>()
+const props = defineProps<{ account: string; chatId: string; name: string; hasAvatar?: boolean }>()
 const root = ref<HTMLElement | null>(null)
 const source = ref('')
 let observer: IntersectionObserver | undefined
@@ -22,7 +22,7 @@ function leaveViewport() {
 }
 
 function enterViewport() {
-  if (source.value || releaseAvatar || !props.account || !props.chatId) return
+  if (source.value || releaseAvatar || !props.account || !props.chatId || props.hasAvatar === false) return
   const id = ++requestId
   const account = props.account
   const chatId = props.chatId

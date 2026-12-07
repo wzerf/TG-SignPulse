@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from io import BytesIO
 from typing import Any
+from weakref import WeakValueDictionary
 
 from fastapi import HTTPException
 
 from backend.services.telegram import get_telegram_service
 from backend.utils.account_locks import get_account_lock
+from backend.utils.cache import TTLCache
 from backend.utils.names import validate_storage_name
 from backend.utils.tg_session import (
     get_account_status,
+    get_account_storage_id,
     get_global_semaphore,
     set_account_status,
 )
@@ -22,6 +26,47 @@ from tg_signer.compat import is_session_invalid_error
 
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
 _media_upload_semaphore = asyncio.Semaphore(2)
+
+# Keep only a bounded, short-lived prefix of each Telegram dialog list. A
+# large account must never require a full scan just to render the first page.
+_DIALOG_CACHE_TTL = 30
+_DIALOG_PREFETCH = 100
+_DIALOG_CACHE_LIMIT = 300
+
+
+@dataclass
+class _DialogSnapshot:
+    identity: tuple
+    items: list[dict]
+    complete: bool
+
+
+_dialog_snapshots = TTLCache[_DialogSnapshot](maxsize=16, ttl=_DIALOG_CACHE_TTL)
+_dialog_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+_dialog_photos = TTLCache[str](maxsize=2048, ttl=_DIALOG_CACHE_TTL)
+_dialog_versions: dict[str, int] = {}
+
+
+def _snapshot_key(account: str, archived: bool) -> str:
+    return f"{account}:{int(archived)}"
+
+
+def _account_identity(account: str) -> tuple:
+    return (
+        get_account_storage_id(account),
+        get_account_status(account).get("checked_at"),
+    )
+
+
+def invalidate_dialogs(account: str) -> None:
+    for archived in (False, True):
+        key = _snapshot_key(account, archived)
+        _dialog_snapshots.delete(key)
+        _dialog_versions[key] = _dialog_versions.get(key, 0) + 1
+
+
+def _photo_key(account: str, peer: str) -> str:
+    return f"{account}:{_account_identity(account)}:{peer}"
 
 
 def _require_valid_session(account: str) -> None:
@@ -147,11 +192,14 @@ async def resolve_chat(client: Any, chat_id: str) -> int | str:
 
 async def download_chat_avatar(account: str, chat_id: str) -> bytes | None:
     async with account_client(account) as client:
-        chat = await client.get_chat(await resolve_chat(client, chat_id))
-        if not chat.photo:
+        photo_id = _dialog_photos.get(_photo_key(account, chat_id))
+        if photo_id is None:
+            chat = await client.get_chat(await resolve_chat(client, chat_id))
+            photo_id = getattr(getattr(chat, "photo", None), "small_file_id", None)
+        if not photo_id:
             return None
         data = bytearray()
-        async for chunk in client.stream_media(chat.photo.small_file_id):
+        async for chunk in client.stream_media(photo_id):
             data.extend(chunk)
             if len(data) > 128 * 1024:
                 raise HTTPException(413, "头像超过大小限制")
@@ -218,6 +266,7 @@ def dialog_data(dialog: Any, archived: bool) -> dict:
         "type": kind,
         "unread_count": getattr(dialog, "unread_messages_count", 0),
         "archived": archived,
+        "has_avatar": bool(getattr(chat, "photo", None)),
         "last_message": str(
             getattr(last, "text", None) or getattr(last, "caption", None) or ""
         ),
@@ -232,7 +281,27 @@ async def dialogs(
     limit: int = 50,
     archived: bool = False,
     kind: str = "all",
+    force: bool = False,
 ) -> dict:
+    _, account = checked_account(account)
+    _require_valid_session(account)
+    key = _snapshot_key(account, archived)
+    lock = _dialog_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _dialog_locks[key] = lock
+    async with lock:
+        _require_valid_session(account)
+        identity = _account_identity(account)
+        version = _dialog_versions.get(key, 0)
+        return await _dialog_page(
+            account, key, identity, version, query, offset, limit, archived, kind, force
+        )
+
+
+async def _dialog_page(
+    account, key, identity, version, query, offset, limit, archived, kind, force
+):
     items = []
     matched = 0
     chat_types = {
@@ -241,28 +310,65 @@ async def dialogs(
         "channels": {"channel"},
     }.get(kind)
     query = query.strip().casefold()
+
+    def matches(item):
+        return (chat_types is None or item["type"] in chat_types) and (
+            not query
+            or query
+            in f"{item['title']} @{item['username'] or ''} {item['id']} {item['last_message']}".casefold()
+        )
+
+    def page(items, complete):
+        return {
+            "items": items[:limit],
+            "has_more": len(items) > limit or (not complete and len(items) <= limit),
+            "next_offset": offset + min(len(items), limit),
+        }
+
+    cached = _dialog_snapshots.get(key)
+    full_scan = force
+    if not force and cached is not None and cached.identity == identity:
+        filtered = [item for item in cached.items if matches(item)]
+        cached_page = filtered[offset : offset + limit + 1]
+        if len(cached_page) > limit or cached.complete:
+            return page(cached_page, cached.complete)
+        # The warm prefix was not deep enough for this page; scan once more
+        # without the short prefix cutoff and publish the larger snapshot.
+        full_scan = True
+
+    prefix = []
+    complete = True
     async with account_client(account) as client:
         async for dialog in client.get_dialogs(from_archive=archived):
             item = dialog_data(dialog, archived)
-            if chat_types is not None and item["type"] not in chat_types:
-                continue
-            if (
-                query
-                and query
-                not in f"{item['title']} @{item['username'] or ''} {item['id']} {item['last_message']}".casefold()
+            if len(prefix) < _DIALOG_CACHE_LIMIT:
+                prefix.append(item)
+            else:
+                complete = False
+            photo_id = getattr(
+                getattr(dialog.chat, "photo", None), "small_file_id", None
+            )
+            if photo_id:
+                _dialog_photos.set(_photo_key(account, item["id"]), photo_id)
+            if matches(item):
+                matched += 1
+                if matched > offset and len(items) <= limit:
+                    items.append(item)
+            if len(items) > limit and len(prefix) >= (
+                _DIALOG_CACHE_LIMIT if full_scan else _DIALOG_PREFETCH
             ):
-                continue
-            matched += 1
-            if matched <= offset:
-                continue
-            items.append(item)
-            if len(items) > limit:
+                complete = False
                 break
-    return {
-        "items": items[:limit],
-        "has_more": len(items) > limit,
-        "next_offset": offset + min(len(items), limit),
-    }
+            if not full_scan and len(prefix) >= _DIALOG_CACHE_LIMIT:
+                complete = False
+                break
+    # Do not publish if the account was replaced/re-authenticated mid-request.
+    if (
+        _dialog_versions.get(key, 0) == version
+        and _account_identity(account) == identity
+    ):
+        _dialog_snapshots.set(key, _DialogSnapshot(identity, prefix, complete))
+    return page(items, complete)
 
 
 async def messages(account: str, chat_id: str, before_id: int, limit: int) -> dict:
@@ -286,7 +392,7 @@ async def send_message(account: str, chat_id: str, text: str, reply: int | None 
     from pyrogram.enums import ParseMode
 
     async with account_client(account) as client:
-        return message_data(
+        data = message_data(
             await client.send_message(
                 await resolve_chat(client, chat_id),
                 text,
@@ -294,13 +400,15 @@ async def send_message(account: str, chat_id: str, text: str, reply: int | None 
                 parse_mode=ParseMode.DISABLED,
             )
         )
+    invalidate_dialogs(account)
+    return data
 
 
 async def edit_message(account: str, chat_id: str, message_id: int, text: str):
     from pyrogram.enums import ParseMode
 
     async with account_client(account) as client:
-        return message_data(
+        data = message_data(
             await client.edit_message_text(
                 await resolve_chat(client, chat_id),
                 message_id,
@@ -308,6 +416,8 @@ async def edit_message(account: str, chat_id: str, message_id: int, text: str):
                 parse_mode=ParseMode.DISABLED,
             )
         )
+    invalidate_dialogs(account)
+    return data
 
 
 async def delete_message(account: str, chat_id: str, message_id: int):
@@ -315,6 +425,7 @@ async def delete_message(account: str, chat_id: str, message_id: int):
         await client.delete_messages(
             await resolve_chat(client, chat_id), message_id, revoke=True
         )
+    invalidate_dialogs(account)
     return {"ok": True}
 
 
@@ -353,9 +464,11 @@ async def send_media(
     reply: int | None,
 ):
     async with account_client(account) as client:
-        return await send_media_with_client(
+        data = await send_media_with_client(
             client, chat_id, data, filename, caption, reply
         )
+    invalidate_dialogs(account)
+    return data
 
 
 async def download_media(account: str, chat_id: str, message_id: int) -> bytes:
@@ -431,4 +544,5 @@ async def dialog_action(account: str, chat_id: str, action: str):
             )
         else:
             raise HTTPException(422, "不支持的会话操作")
+    invalidate_dialogs(account)
     return {"ok": True}
