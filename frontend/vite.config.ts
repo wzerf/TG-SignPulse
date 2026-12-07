@@ -46,6 +46,7 @@ export default defineConfig({
               !url.pathname.startsWith('/api/ops/') &&
               !url.pathname.startsWith('/api/keyword-hits/') &&
               !url.pathname.startsWith('/api/accounts') &&
+              !url.pathname.startsWith('/api/communications/') &&
               !url.pathname.startsWith('/api/logs') &&
               !url.pathname.includes('/run'),
             handler: 'NetworkFirst',

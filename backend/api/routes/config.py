@@ -472,6 +472,7 @@ def delete_ai_config(current_user: User = Depends(get_current_user)):
 
 
 class GlobalSettingsRequest(BaseModel):
+    chat_center_enabled: Optional[bool] = None
     allow_community_plugins: Optional[bool] = None
     sign_interval: Optional[int] = None
     log_retention_days: Optional[int] = None
@@ -526,6 +527,7 @@ class GlobalSettingsRequest(BaseModel):
 
 
 class GlobalSettingsResponse(BaseModel):
+    chat_center_enabled: bool = False
     allow_community_plugins: bool = False
     # 开关取值来源：file=设置文件显式键，env=环境变量，default=默认关闭
     allow_community_plugins_source: Literal["file", "env", "default"] = "default"

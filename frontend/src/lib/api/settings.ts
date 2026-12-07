@@ -109,6 +109,7 @@ export const testAIConnection = (token: string) =>
 // ─── 全局设置 ───
 
 export interface GlobalSettings {
+  chat_center_enabled?: boolean;
   allow_community_plugins?: boolean;
   /** 开关取值来源：file=设置文件，env=环境变量，default=默认关闭 */
   allow_community_plugins_source?: 'file' | 'env' | 'default';

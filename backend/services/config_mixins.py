@@ -186,6 +186,9 @@ def normalize_global_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     """
     normalized = dict(settings)
 
+    if "chat_center_enabled" in normalized:
+        normalized["chat_center_enabled"] = normalized["chat_center_enabled"] is True
+
     if "allow_community_plugins" in normalized:
         value = normalized["allow_community_plugins"]
         if isinstance(value, str):
@@ -1598,6 +1601,7 @@ class GlobalSettingsMixin:
 
         override_data_dir = load_data_dir_override()
         default_settings = {
+            "chat_center_enabled": False,
             "sign_interval": None,  # None 表示使用随机 1-120 秒
             "log_retention_days": 7,
             "data_dir": str(override_data_dir) if override_data_dir else None,
@@ -1648,6 +1652,7 @@ class GlobalSettingsMixin:
             file_settings = {}
         settings = dict(default_settings)
         settings.update(file_settings)
+        settings["chat_center_enabled"] = settings["chat_center_enabled"] is True
         # 彻底移除遗留废弃的 s3_* 历史字段
         for s3_k in [k for k in list(settings.keys()) if k.startswith("s3_")]:
             settings.pop(s3_k, None)

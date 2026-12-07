@@ -61,6 +61,15 @@ def mixin(tmp_path: Path):
 
 
 class TestGlobalSettingsCache:
+    def test_chat_center_defaults_off_and_persists_toggle(self, mixin):
+        assert mixin.get_global_settings()["chat_center_enabled"] is False
+        assert mixin.save_global_settings({"chat_center_enabled": True})
+        assert mixin.get_global_settings()["chat_center_enabled"] is True
+        assert mixin.save_global_settings({"log_retention_days": 30})
+        assert mixin.get_global_settings()["chat_center_enabled"] is True
+        assert mixin.save_global_settings({"chat_center_enabled": False})
+        assert mixin.get_global_settings()["chat_center_enabled"] is False
+
     def test_repeated_read_hits_cache(self, mixin):
         assert mixin.get_global_settings()["log_retention_days"] == 7
         first_reads = mixin.read_count
