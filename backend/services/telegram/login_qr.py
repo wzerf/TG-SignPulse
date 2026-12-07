@@ -677,7 +677,12 @@ class TelegramQrLoginMixin:
 
                 result = await client.invoke(
                     raw.functions.auth.ExportLoginToken(
-                        api_id=api_id, api_hash=api_hash, except_ids=[]
+                        # 必须使用事务内已解析的凭据对：高级设置留空时入参为 None，
+                        # 表单值可能是带空白的字符串，直接把原始入参交给 TL 序列化
+                        # 会抛 "'NoneType' object has no attribute 'to_bytes'"。
+                        api_id=api_id_value,
+                        api_hash=api_hash_value,
+                        except_ids=[],
                     )
                 )
 

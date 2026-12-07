@@ -557,6 +557,96 @@ class TestSessionCredentialCompatibility:
 
 
 class TestLoginTransactionConsistency:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "source", ["default", "panel", "env", "account", "explicit"]
+    )
+    async def test_qr_start_serializes_resolved_credentials(
+        self, store, monkeypatch, source
+    ):
+        from unittest.mock import MagicMock
+
+        from pyrogram import raw
+
+        from backend.services.telegram import login_qr
+        from backend.services.telegram.login_phone import TelegramPhoneLoginMixin
+
+        class Dummy(login_qr.TelegramQrLoginMixin, TelegramPhoneLoginMixin):
+            session_dir = store.parent
+
+            def _normalize_account_name(self, name):
+                return name
+
+        account = "qr-credential-test"
+        monkeypatch.delenv("TG_API_ID", raising=False)
+        monkeypatch.delenv("TG_API_HASH", raising=False)
+        panel = {}
+        kwargs = {}
+        expected = (int(DEFAULT_API_ID), DEFAULT_API_HASH)
+        expected_source = source
+        if source == "panel":
+            panel = {"api_id": "222", "api_hash": "panel-hash"}
+            expected = (222, "panel-hash")
+        elif source == "env":
+            monkeypatch.setenv("TG_API_ID", "333")
+            monkeypatch.setenv("TG_API_HASH", "env-hash")
+            expected = (333, "env-hash")
+        elif source == "account":
+            tg_session.set_account_credentials(
+                account, 444, "account-hash", mark_needs_relogin=False
+            )
+            expected = (444, "account-hash")
+        elif source == "explicit":
+            kwargs = {"api_id": " 555 ", "api_hash": " explicit-hash "}
+            expected = (555, "explicit-hash")
+            expected_source = "account"
+
+        monkeypatch.setattr(
+            "backend.services.config.get_config_service",
+            lambda: SimpleNamespace(
+                get_telegram_config=lambda: panel,
+                get_global_proxy=lambda: None,
+                require_proxy_for_telegram=lambda: False,
+            ),
+        )
+        monkeypatch.setattr("tg_signer.core.close_client_by_name", AsyncMock())
+        monkeypatch.setattr(login_qr, "get_session_mode", lambda: "string")
+        monkeypatch.setattr(login_qr, "get_global_semaphore", asyncio.Semaphore)
+
+        async def invoke(request):
+            # 使用真实 TL 序列化，不能让 Mock 吞掉 None/string API ID 错误。
+            request.write()
+            return raw.types.auth.LoginToken(expires=60, token=b"test-token")
+
+        client = MagicMock()
+        client.connect = AsyncMock()
+        client.invoke = AsyncMock(side_effect=invoke)
+        client.is_initialized = False
+        client.is_connected = True
+        client.initialize = AsyncMock()
+        client.disconnect = AsyncMock()
+        client.add_handler.return_value = ("handler", 0)
+        factory = MagicMock(return_value=client)
+        monkeypatch.setattr("pyrogram.Client", factory)
+
+        service = Dummy()
+        result = await service.start_qr_login(account, **kwargs)
+        login_id = result["login_id"]
+        try:
+            assert result["qr_uri"] == "tg://login?token=dGVzdC10b2tlbg=="
+            request = client.invoke.call_args.args[0]
+            assert isinstance(request, raw.functions.auth.ExportLoginToken)
+            assert (request.api_id, request.api_hash) == expected
+            assert (
+                factory.call_args.kwargs["api_id"],
+                factory.call_args.kwargs["api_hash"],
+            ) == expected
+            data = login_qr._qr_login_sessions[login_id]
+            assert service._resolve_api_credentials(data) == expected
+            assert data["api_credentials_source"] == expected_source
+        finally:
+            await service.cancel_qr_login(login_id)
+
     def test_qr_credentials_are_reused_from_transaction(self):
         from backend.services.telegram.login_qr import TelegramQrLoginMixin
 
