@@ -36,6 +36,28 @@ def test_chat_routes_require_auth_and_enabled_setting(monkeypatch):
         assert client.get(path, params={"limit": 101}).status_code == 422
 
 
+def test_messages_route_passes_force(monkeypatch):
+    monkeypatch.setattr(
+        routes,
+        "get_config_service",
+        lambda: SimpleNamespace(
+            get_global_settings=lambda: {"chat_center_enabled": True}
+        ),
+    )
+    messages = AsyncMock(return_value={"items": [], "has_more": False})
+    monkeypatch.setattr(service, "messages", messages)
+    app = FastAPI()
+    app.include_router(routes.router, prefix="/api")
+    app.dependency_overrides[get_current_user] = lambda: object()
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/communications/alpha/messages",
+            params={"chat_id": "123", "force": True},
+        )
+        assert response.status_code == 200
+        messages.assert_awaited_once_with("alpha", "123", 0, 50, True)
+
+
 @pytest.mark.asyncio
 async def test_duplicated_auth_key_marks_account_invalid_without_deleting(monkeypatch):
     class Duplicate(Exception):
@@ -188,6 +210,78 @@ async def test_avatar_uses_dialog_photo_hint_without_get_chat(monkeypatch):
     service._dialog_photos.clear()
     service._dialog_photos.set(service._photo_key("avatar", "123"), "photo-id")
     assert await service.download_chat_avatar("avatar", "123") == b"jpeg"
+
+
+def _fake_messages(count: int, chat_id: int = 123):
+    return [
+        SimpleNamespace(
+            id=index,
+            chat=SimpleNamespace(id=chat_id),
+            from_user=None,
+            sender_chat=None,
+            text=f"message {index}",
+            caption=None,
+            date=None,
+            outgoing=False,
+            media=None,
+            reply_to_message_id=None,
+            empty=False,
+        )
+        for index in range(count, 0, -1)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_message_page_uses_one_history_rpc_and_avoids_extra_probe(monkeypatch):
+    from pyrogram.methods.messages import get_chat_history as history_module
+
+    calls = []
+
+    async def get_chunk(client, chat_id, **kwargs):
+        calls.append(kwargs)
+        return _fake_messages(51)
+
+    @asynccontextmanager
+    async def account_client(account):
+        yield SimpleNamespace(in_memory=False)
+
+    monkeypatch.setattr(history_module, "get_chunk", get_chunk)
+    monkeypatch.setattr(service, "account_client", account_client)
+    page = await service._fetch_message_page("alpha", "123", 0, 50)
+    assert calls == [{"offset_id": 0, "limit": 51}]
+    assert page["has_more"] is True
+    assert page["next_before_id"] == 2
+    assert len(page["items"]) == 50
+
+
+@pytest.mark.asyncio
+async def test_message_pages_are_cached_and_force_refresh_bypasses(monkeypatch):
+    from pyrogram.methods.messages import get_chat_history as history_module
+
+    calls = 0
+
+    async def get_chunk(client, chat_id, **kwargs):
+        return _fake_messages(51)
+
+    @asynccontextmanager
+    async def account_client(account):
+        nonlocal calls
+        calls += 1
+        yield SimpleNamespace(in_memory=False)
+
+    monkeypatch.setattr(history_module, "get_chunk", get_chunk)
+    monkeypatch.setattr(service, "account_client", account_client)
+    monkeypatch.setattr(service, "checked_account", lambda account: (None, account))
+    monkeypatch.setattr(service, "_require_valid_session", lambda account: None)
+    monkeypatch.setattr(service, "get_account_storage_id", lambda account: "messages")
+    service._message_pages.clear()
+
+    first = await service.messages("alpha", "123", 0, 50)
+    second = await service.messages("alpha", "123", 0, 50)
+    assert calls == 1
+    assert first == second
+    await service.messages("alpha", "123", 0, 50, True)
+    assert calls == 2
 
 
 @pytest.mark.asyncio

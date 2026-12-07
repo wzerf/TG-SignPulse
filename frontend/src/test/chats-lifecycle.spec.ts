@@ -83,6 +83,23 @@ describe('chat page request ownership', () => {
     wrapper.unmount()
   })
 
+  it('bypasses the message snapshot when refreshing the open conversation', async () => {
+    api.listDialogs.mockResolvedValue({ items: [
+      { id: '1', title: 'First', type: 'private', unread_count: 0, archived: false },
+    ], has_more: false })
+    const wrapper = mountChats()
+    await flushPromises()
+    await wrapper.find('.chat-dialog').trigger('click')
+    await flushPromises()
+    api.listMessages.mockClear()
+    await wrapper.find(`button[aria-label="${i18n.global.t('chats.refreshMessages')}"]`).trigger('click')
+    await flushPromises()
+    const [account, chat, before, force, signal] = api.listMessages.mock.calls.at(-1)!
+    expect([account, chat, before, force]).toEqual(['alpha', '1', 0, true])
+    expect(signal).toBeInstanceOf(AbortSignal)
+    wrapper.unmount()
+  })
+
   it('replaces the empty conversation state with a relogin action when the session is revoked', async () => {
     api.listDialogs.mockRejectedValueOnce(Object.assign(new Error('AUTH_KEY_DUPLICATED'), { code: 'AUTH_KEY_DUPLICATED' }))
     const wrapper = mountChats()

@@ -32,7 +32,7 @@ function showError(cause: unknown) {
     error.value = ''
     ++generation; ++messageGeneration; ++officialGeneration
     dialogs.value = []; messages.value = []; officialMessages.value = []; selected.value = null
-    loading.value = false; officialLoading.value = false
+    loading.value = false; officialLoading.value = false; messagesLoading.value = false
     chatAvatarCache.clear()
     return
   }
@@ -129,9 +129,10 @@ function setChatCenterEnabled(value: boolean) {
   text.value = ''; clearSelectedFile(); reply.value = null; editing.value = null
   if (!enabled.value) {
     ++generation; ++messageGeneration
+    messageAbort?.abort()
     dialogs.value = []; messages.value = []; selected.value = null
     moreDialogs.value = false; moreMessages.value = false
-    loading.value = false
+    loading.value = false; messagesLoading.value = false
     chatAvatarCache.clear()
     void loadOfficialMessages()
   } else {
@@ -162,8 +163,9 @@ onMounted(async () => {
   finally { if (active) settingsReady.value = true }
 })
 
-const dialogs = ref<Dialog[]>([]), messages = ref<Message[]>([]), selected = ref<Dialog | null>(null), query = ref(''), archived = ref(false), text = ref(''), busy = ref(false), loading = ref(false), moreDialogs = ref(false), moreMessages = ref(false), reply = ref<Message | null>(null), editing = ref<Message | null>(null), file = ref<File | null>(null), fileInput = ref<HTMLInputElement | null>(null)
+const dialogs = ref<Dialog[]>([]), messages = ref<Message[]>([]), selected = ref<Dialog | null>(null), query = ref(''), archived = ref(false), text = ref(''), busy = ref(false), loading = ref(false), messagesLoading = ref(false), moreDialogs = ref(false), moreMessages = ref(false), reply = ref<Message | null>(null), editing = ref<Message | null>(null), file = ref<File | null>(null), fileInput = ref<HTMLInputElement | null>(null)
 let generation = 0, messageGeneration = 0, nextOffset = 0, before = 0, timer: ReturnType<typeof setTimeout> | undefined
+let messageAbort: AbortController | undefined
 watch(account, () => { sessionInvalid.value = false }, { flush: 'sync' })
 const kind = ref<DialogKind>('all')
 const dialogKinds: { value: DialogKind; label: string }[] = [
@@ -206,19 +208,25 @@ async function loadDialogs(append = false, force = false) {
   }
 }
 
-async function loadMessages(older = false) {
+async function loadMessages(older = false, force = false) {
   if (!active || !enabled.value || !selected.value) return
+  messageAbort?.abort()
+  const controller = new AbortController()
+  messageAbort = controller
   const gen = ++messageGeneration
   const acc = account.value, chat = selected.value.id
+  messagesLoading.value = true
   try {
-    const page = await listMessages(acc, chat, older ? before : 0)
+    const page = await listMessages(acc, chat, older ? before : 0, force, controller.signal)
     if (gen !== messageGeneration || account.value !== acc || selected.value?.id !== chat) return
     messages.value = older ? [...page.items, ...messages.value] : page.items
     before = page.next_before_id ?? 0
     moreMessages.value = page.has_more
     enforceMemoryLimit()
   } catch (e) {
-    if (gen === messageGeneration) showError(e)
+    if (gen === messageGeneration && !controller.signal.aborted) showError(e)
+  } finally {
+    if (gen === messageGeneration) messagesLoading.value = false
   }
 }
 
@@ -249,6 +257,8 @@ watch(account, () => {
   error.value = ''
   chatAvatarCache.clear()
   ++messageGeneration
+  messageAbort?.abort()
+  messagesLoading.value = false
   if (settingsReady.value && !enabled.value) void loadOfficialMessages()
   else void loadDialogs()
 })
@@ -278,6 +288,7 @@ onUnmounted(() => {
   chatAvatarCache.clear()
   ++generation
   ++messageGeneration
+  messageAbort?.abort()
   ++officialGeneration
   clearTimeout(timer)
   if (copiedTimer) clearTimeout(copiedTimer)
@@ -295,7 +306,7 @@ async function submit() {
     else await sendMessage(acc, chat, text.value, reply.value?.id)
     if (ownsSelection()) {
       text.value = ''; clearSelectedFile(); reply.value = null; editing.value = null
-      await loadMessages()
+      await loadMessages(false, true)
     }
     if (active && account.value === acc) await loadDialogs(false, true)
   } catch (cause) { if (ownsSelection()) showError(cause) }
@@ -309,7 +320,7 @@ async function remove(message: Message) {
   if (!await confirm({ title: t('chats.deleteMessage'), message: t('chats.deleteMessageConfirm'), danger: true }) || !ownsSelection()) return
   try {
     await deleteMessage(acc, chat, message.id)
-    if (ownsSelection()) await loadMessages()
+    if (ownsSelection()) await loadMessages(false, true)
   } catch (cause) { if (ownsSelection()) showError(cause) }
 }
 
@@ -574,11 +585,12 @@ function selectFile(event: Event) {
             </div>
             <button class="panel-button" :title="t('chats.markRead')" :aria-label="t('chats.markRead')" @click="action('read')"><CheckCheck :size="18" /></button>
             <button class="panel-button" :title="selected.archived ? t('chats.unarchive') : t('chats.archive')" :aria-label="selected.archived ? t('chats.unarchive') : t('chats.archive')" @click="action(selected.archived ? 'unarchive' : 'archive')"><Archive :size="18" /></button>
-            <button class="panel-button" :title="t('chats.refreshMessages')" :aria-label="t('chats.refreshMessages')" @click="loadMessages()"><RefreshCw :size="18" /></button>
+            <button class="panel-button" :title="t('chats.refreshMessages')" :aria-label="t('chats.refreshMessages')" @click="loadMessages(false, true)"><RefreshCw :size="18" /></button>
           </header>
           <div class="chat-messages">
             <button v-if="moreMessages" class="panel-button mx-auto" @click="loadMessages(true)">{{ t('chats.olderMessages') }}</button>
-            <p v-if="!messages.length" class="panel-empty">{{ t('chats.noMessages') }}</p>
+            <p v-if="messagesLoading && !messages.length" class="panel-empty" role="status">{{ t('chats.loadingMessages') }}</p>
+            <p v-else-if="!messages.length" class="panel-empty">{{ t('chats.noMessages') }}</p>
             <article v-for="m in messages" :key="m.id" class="chat-bubble" :class="{ outgoing: m.outgoing }">
               <p class="chat-sender">{{ m.sender_name }}</p>
               <p class="whitespace-pre-wrap break-words">{{ m.text }}</p>

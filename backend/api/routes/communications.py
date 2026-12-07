@@ -4,7 +4,16 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 from fastapi.responses import Response
 from pydantic import BaseModel, Field, constr, validator
 
@@ -74,12 +83,16 @@ async def dialogs(
 
 @router.get("/{account}/messages")
 async def messages(
+    request: Request,
     account: str,
     chat_id: str = Query(..., max_length=64),
     before_id: int = Query(0, ge=0, le=2147483647),
     limit: int = Query(50, ge=1, le=100),
+    force: bool = False,
 ):
-    return await service.messages(account, chat_id, before_id, limit)
+    if await request.is_disconnected():
+        raise HTTPException(499, "CLIENT_CLOSED_REQUEST")
+    return await service.messages(account, chat_id, before_id, limit, force)
 
 
 @router.post("/{account}/messages")

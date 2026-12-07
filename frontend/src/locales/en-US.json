@@ -687,6 +687,7 @@
     "refreshMessages": "Refresh messages",
     "olderMessages": "Older messages",
     "noMessages": "No messages; refresh to load them",
+    "loadingMessages": "Loading messages…",
     "download": "Download",
     "attachment": "attachment",
     "reply": "Reply",

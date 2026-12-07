@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -45,6 +46,10 @@ _dialog_snapshots = TTLCache[_DialogSnapshot](maxsize=16, ttl=_DIALOG_CACHE_TTL)
 _dialog_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 _dialog_photos = TTLCache[str](maxsize=2048, ttl=_DIALOG_CACHE_TTL)
 _dialog_versions: dict[str, int] = {}
+_MESSAGE_CACHE_TTL = 15
+_MESSAGE_CACHE_MAX_BYTES = 256 * 1024
+_message_pages = TTLCache[dict](maxsize=32, ttl=_MESSAGE_CACHE_TTL)
+_message_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 def _snapshot_key(account: str, archived: bool) -> str:
@@ -63,6 +68,13 @@ def invalidate_dialogs(account: str) -> None:
         key = _snapshot_key(account, archived)
         _dialog_snapshots.delete(key)
         _dialog_versions[key] = _dialog_versions.get(key, 0) + 1
+
+
+def invalidate_messages(account: str) -> None:
+    # Also invalidate pages for username/ID aliases of the same conversation.
+    for key in _message_pages.keys():
+        if key.startswith(f"{account}\0"):
+            _message_pages.delete(key)
 
 
 def _photo_key(account: str, peer: str) -> str:
@@ -371,15 +383,67 @@ async def _dialog_page(
     return page(items, complete)
 
 
-async def messages(account: str, chat_id: str, before_id: int, limit: int) -> dict:
+async def messages(
+    account: str, chat_id: str, before_id: int, limit: int, force: bool = False
+) -> dict:
+    _, account = checked_account(account)
+    _require_valid_session(account)
+    peer = str(peer_id(chat_id))
+    identity = get_account_storage_id(account)
+    key = f"{account}\0{identity!r}\0{peer}\0{before_id}\0{limit}"
+    lock = _message_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _message_locks[key] = lock
+    async with lock:
+        _require_valid_session(account)
+        # Authorization or writes may have changed while waiting for a reader.
+        current_identity = get_account_storage_id(account)
+        if current_identity != identity:
+            raise HTTPException(409, "ACCOUNT_SESSION_INVALID")
+        cached = _message_pages.get(key)
+        if cached is not None and not force:
+            return cached
+        version = _dialog_versions.get(_snapshot_key(account, False), 0)
+        page = await _fetch_message_page(account, peer, before_id, limit)
+        if (
+            peer != "777000"
+            and get_account_storage_id(account) == identity
+            and _dialog_versions.get(_snapshot_key(account, False), 0) == version
+            and len(json.dumps(page, ensure_ascii=False).encode("utf-8"))
+            <= _MESSAGE_CACHE_MAX_BYTES
+        ):
+            _message_pages.set(key, page)
+        return page
+
+
+async def _fetch_message_page(
+    account: str, chat_id: str, before_id: int, limit: int
+) -> dict:
+    # Kurigram's iterator makes another GetHistory RPC when a short page is
+    # returned. The underlying single-page helper avoids that extra round trip.
+    from pyrogram.methods.messages.get_chat_history import get_chunk
+
     items = []
     async with account_client(account) as client:
         peer = await resolve_chat(client, chat_id)
-        async for message in client.get_chat_history(
-            peer, offset_id=before_id, limit=limit + 1
-        ):
-            if not getattr(message, "empty", False):
-                items.append(message_data(message))
+        cursor = before_id
+        while len(items) <= limit:
+            batch_limit = min(100, limit + 1 - len(items))
+            batch = await get_chunk(client, peer, offset_id=cursor, limit=batch_limit)
+            if not batch:
+                break
+            next_cursor = min(message.id for message in batch)
+            if cursor and next_cursor >= cursor:
+                break
+            items.extend(
+                message_data(message)
+                for message in batch
+                if not getattr(message, "empty", False)
+            )
+            if len(batch) < batch_limit:
+                break
+            cursor = next_cursor
     page = items[:limit]
     return {
         "items": list(reversed(page)),
@@ -401,6 +465,7 @@ async def send_message(account: str, chat_id: str, text: str, reply: int | None 
             )
         )
     invalidate_dialogs(account)
+    invalidate_messages(account)
     return data
 
 
@@ -417,6 +482,7 @@ async def edit_message(account: str, chat_id: str, message_id: int, text: str):
             )
         )
     invalidate_dialogs(account)
+    invalidate_messages(account)
     return data
 
 
@@ -426,6 +492,7 @@ async def delete_message(account: str, chat_id: str, message_id: int):
             await resolve_chat(client, chat_id), message_id, revoke=True
         )
     invalidate_dialogs(account)
+    invalidate_messages(account)
     return {"ok": True}
 
 
@@ -468,6 +535,7 @@ async def send_media(
             client, chat_id, data, filename, caption, reply
         )
     invalidate_dialogs(account)
+    invalidate_messages(account)
     return data
 
 
