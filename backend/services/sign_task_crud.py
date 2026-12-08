@@ -342,60 +342,84 @@ class SignTaskCrudMixin:
     def toggle_task_enabled(
         self, *, account_name: str, task_name: str
     ) -> dict[str, Any]:
-        """原子翻转任务启用状态并使调度与缓存生效"""
-        config_path = self.resolve_task_config_path(
-            account_name=account_name, task_name=task_name
-        )
-        from backend.services.task_config_io import update_task_config
+        """原子翻转任务启用状态并使调度与缓存生效。
 
-        def _transform(current: dict[str, Any]) -> dict[str, Any]:
-            cur_enabled = current.get("enabled", True)
-            current["enabled"] = not cur_enabled
-            return current
+        多账号任务（共享 task_group_id 或同一账号集）的副本共用同一个开关：
+        前端聚合视图只带首个账号，若仅翻转该副本，「所有会话」监听等其他账号
+        仍会继续消费消息，暂停/恢复语义失真。因此对任务集全部副本加锁后统一翻转。
+        """
+        task_name = validate_storage_name(task_name, field_name="task_name")
+        related = self._find_related_task_infos(task_name, account_name)
+        targets: List[str] = []
+        for acc in [account_name, *(item.get("account_name") for item in related)]:
+            cleaned = str(acc or "").strip()
+            if cleaned and cleaned != "*" and cleaned not in targets:
+                targets.append(cleaned)
+        if not targets:
+            raise ValueError(f"任务 {task_name} 不存在")
+        config_paths = {
+            acc: self.resolve_task_config_path(account_name=acc, task_name=task_name)
+            for acc in targets
+        }
 
-        def _validate(cfg: dict[str, Any]) -> None:
-            _validate_chats_workflow(
-                cfg.get("chats", []), task_engine=cfg.get("execution_engine")
-            )
-            _validate_chats_regex_safety(cfg.get("chats"))
+        from backend.services.task_config_io import locked_task_paths
 
-        updated = update_task_config(config_path, _transform, validate=_validate)
-        self.invalidate_tasks_cache(account_name=account_name)
+        updated_by_account: dict[str, dict[str, Any]] = {}
+        # 多副本按规范路径顺序加锁，避免与 update_task 等批量写路径交叉死锁
+        with locked_task_paths(config_paths.values()):
+            for acc, config_path in config_paths.items():
+                config = read_json_safe(config_path)
+                if not isinstance(config, dict):
+                    raise ValueError(f"任务 {task_name} 配置无法读取")
+                updated_by_account[acc] = config
 
-        try:
-            from backend.services.sign_task_crud_helpers import resolve_schedule_plan
+            primary = updated_by_account[targets[0]]
+            enabled = not primary.get("enabled", True)
+            # 已有配置即使无法通过新版校验，也必须允许暂停；恢复时再校验。
+            # 先校验所有副本，再写入，避免部分账号恢复失败。
+            if enabled:
+                for cfg in updated_by_account.values():
+                    _validate_chats_workflow(
+                        cfg.get("chats", []), task_engine=cfg.get("execution_engine")
+                    )
+                    _validate_chats_regex_safety(cfg.get("chats"))
+            for acc, cfg in updated_by_account.items():
+                cfg["enabled"] = enabled
+                write_json_atomic(config_paths[acc], cfg)
 
-            schedule_plan = resolve_schedule_plan(
-                sign_at=updated.get("sign_at", ""),
-                enabled=updated.get("enabled", True),
-                execution_mode=updated.get("execution_mode", "fixed"),
-                range_start=updated.get("range_start", ""),
-                range_end=updated.get("range_end", ""),
-            )
-            from backend.scheduler import (
-                add_or_update_sign_task_job,
-                remove_sign_task_job,
-            )
+        self.invalidate_tasks_cache()
 
-            if schedule_plan["should_schedule"]:
-                add_or_update_sign_task_job(
-                    account_name,
-                    task_name,
-                    schedule_plan["trigger_cron"],
-                    enabled=updated.get("enabled", True),
-                    jitter=updated.get("jitter_seconds", 0),
+        from backend.scheduler import add_or_update_sign_task_job, remove_sign_task_job
+        from backend.services.sign_task_config_build import resolve_schedule_plan
+
+        for acc, cfg in updated_by_account.items():
+            try:
+                schedule_plan = resolve_schedule_plan(
+                    cfg.get("execution_mode", "fixed"),
+                    sign_at=cfg.get("sign_at", ""),
+                    range_start=cfg.get("range_start", ""),
                 )
-            else:
-                remove_sign_task_job(account_name, task_name)
-        except Exception as exc:
-            _logger.warning("任务 %s 状态翻转后调度更新失败: %s", task_name, exc)
+                if schedule_plan["should_schedule"]:
+                    add_or_update_sign_task_job(
+                        acc,
+                        task_name,
+                        schedule_plan["trigger_cron"],
+                        enabled=enabled,
+                        jitter=cfg.get("jitter_seconds", 0),
+                    )
+                else:
+                    remove_sign_task_job(acc, task_name)
+            except Exception as exc:
+                _logger.warning(
+                    "任务 %s/%s 状态翻转后调度更新失败: %s", acc, task_name, exc
+                )
 
         if hasattr(self, "get_task") and callable(self.get_task):
-            task_info = self.get_task(task_name, account_name=account_name)
+            task_info = self.get_task(task_name, account_name=targets[0])
             if task_info:
                 return task_info
 
-        return {**updated, "name": task_name, "account_name": account_name}
+        return {**primary, "name": task_name, "account_name": targets[0]}
 
     def apply_semantic_patch(
         self,
