@@ -1,0 +1,196 @@
+import asyncio
+import importlib.util
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from pyrogram.enums import ParseMode
+
+from tg_signer.core.plugin_host import PluginProcessHost
+from tg_signer.core.plugin_ipc import ProxyMessage, serialize_message_for_worker
+from tg_signer.core.plugins import PluginContext, PluginRegistry
+
+PLUGIN_FILE = (
+    Path(__file__).resolve().parent.parent / "plugins" / "emotional_partner" / "main.py"
+)
+PARAMS = {"baseUrl": "https://ai.example.com/", "machineCode": "code-1"}
+
+
+def load_handler():
+    spec = importlib.util.spec_from_file_location(
+        "emotional_partner_plugin", PLUGIN_FILE
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.emotional_partner_handler
+
+
+def build_ctx(*, chat_type="private", chat_id=1001, user_id=1001, text="在吗"):
+    outgoing = chat_id != user_id
+    message = ProxyMessage(
+        {
+            "id": 10,
+            "text": text,
+            "chat": {"id": chat_id, "title": None, "type": chat_type},
+            "from_user": {"id": user_id, "username": "u"},
+            "outgoing": outgoing,
+        }
+    )
+    ctx = MagicMock()
+    ctx.message = message
+    ctx.chat_id = chat_id
+    ctx.params = dict(PARAMS)
+    ctx.log = MagicMock()
+    ctx.send_message = AsyncMock()
+    return ctx
+
+
+def http_response(payload):
+    return SimpleNamespace(status_code=200, json=lambda: payload)
+
+
+@pytest.mark.asyncio
+async def test_forwards_private_message_and_sends_reply():
+    handler = load_handler()
+    ctx = build_ctx()
+    client = MagicMock()
+    client.post = AsyncMock(
+        return_value=http_response({"data": {"replies": [" 你好 ", ""]}})
+    )
+
+    with patch("httpx.AsyncClient") as factory:
+        factory.return_value.__aenter__.return_value = client
+        assert await handler(ctx) is True
+
+    url = client.post.await_args.args[0]
+    assert url == "https://ai.example.com/api/v1/tg-bridge/messages"
+    assert client.post.await_args.kwargs["json"] == {
+        "chatId": "1001",
+        "messageId": "10",
+        "text": "在吗",
+    }
+    ctx.send_message.assert_awaited_once_with("你好", parse_mode="disabled")
+
+
+@pytest.mark.asyncio
+async def test_splits_long_reply_and_ignores_non_private_chat():
+    handler = load_handler()
+    ctx = build_ctx()
+    client = MagicMock()
+    client.post = AsyncMock(
+        return_value=http_response({"data": {"replies": ["a" * 4500]}})
+    )
+
+    with patch("httpx.AsyncClient") as factory:
+        factory.return_value.__aenter__.return_value = client
+        assert await handler(ctx) is True
+
+    assert [len(call.args[0]) for call in ctx.send_message.await_args_list] == [
+        2000,
+        2000,
+        500,
+    ]
+
+    group_ctx = build_ctx(chat_type="supergroup", chat_id=-100)
+    assert await handler(group_ctx) is False
+    assert group_ctx.send_message.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_returns_false_on_error_without_leaking_code():
+    handler = load_handler()
+    ctx = build_ctx()
+    client = MagicMock()
+    client.post = AsyncMock(return_value=SimpleNamespace(status_code=401))
+
+    with patch("httpx.AsyncClient") as factory:
+        factory.return_value.__aenter__.return_value = client
+        assert await handler(ctx) is False
+
+    logged = " ".join(str(call.args[0]) for call in ctx.log.call_args_list)
+    assert "HTTP 401" in logged
+    assert PARAMS["machineCode"] not in logged
+
+    ctx.params = {**PARAMS, "machineCode": ""}
+    assert await handler(ctx) is False
+
+
+def test_proxy_message_exposes_direction_flags():
+    raw = MagicMock(id=7, text="hi", outgoing=True)
+    raw.chat = MagicMock(id=1, title=None, type="private")
+    raw.from_user = MagicMock(id=1, username="me", first_name=None, last_name=None)
+    raw.from_user.is_self = True
+    raw.from_user.is_bot = False
+
+    serialized = serialize_message_for_worker(raw)
+    assert serialized["outgoing"] is True
+    assert serialized["from_user"]["is_self"] is True
+
+    proxy = ProxyMessage(serialized)
+    assert proxy.outgoing is True
+    assert proxy.from_user.is_self is True
+    assert proxy.from_user.is_bot is False
+
+    assert ParseMode("disabled") is ParseMode.DISABLED
+
+
+@pytest.mark.asyncio
+async def test_empty_success_is_intentional_silence():
+    handler = load_handler()
+    ctx = build_ctx()
+    client = MagicMock()
+    client.post = AsyncMock(return_value=http_response({"data": {"replies": []}}))
+    with patch("httpx.AsyncClient") as factory:
+        factory.return_value.__aenter__.return_value = client
+        assert await handler(ctx) is True
+    ctx.send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_real_worker_bridge_round_trip():
+    async def respond(reader, writer):
+        headers = await reader.readuntil(b"\r\n\r\n")
+        length = next(
+            int(line.split(b":", 1)[1])
+            for line in headers.split(b"\r\n")
+            if line.lower().startswith(b"content-length:")
+        )
+        payload = json.loads(await reader.readexactly(length))
+        body = json.dumps({"data": {"replies": [payload["text"] + " OK"]}}).encode()
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+            + body
+        )
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(respond, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    raw = SimpleNamespace(
+        id=10,
+        text="你好",
+        chat=SimpleNamespace(id=123, type="private"),
+        from_user=SimpleNamespace(id=123, is_self=False, is_bot=False),
+        outgoing=False,
+    )
+    app = SimpleNamespace(send_message=AsyncMock(return_value=None))
+    ctx = PluginContext(
+        app=app,
+        chat_id=123,
+        message=raw,
+        params={"baseUrl": f"http://127.0.0.1:{port}", "machineCode": "testing"},
+    )
+    try:
+        PluginRegistry.load_plugins_from_dir(PLUGIN_FILE.parent.parent)
+        host = PluginProcessHost("emotional_partner", ctx=ctx, timeout=15.0)
+        assert await host.execute() is True
+        app.send_message.assert_awaited_once_with(
+            123, "你好 OK", parse_mode=ParseMode.DISABLED
+        )
+    finally:
+        server.close()
+        await server.wait_closed()

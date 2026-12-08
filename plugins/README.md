@@ -87,4 +87,8 @@ TG-SignPulse 随包提供了丰富的开箱即用官方插件，用户可在前�
   - **模式**：`reactive`
   - **参数**：`target_keyword`（商品关键词，如 `31B Token`），`sold_out_tag`（售罄标识，如 `Sold out`），`notify_webhook`（可选告警通知 URL），`auto_checkout`（可选是否自动点击抢购）。
 
+- **[`emotional_partner`](./emotional_partner/main.py)**：情感陪伴 AI 回复，将指定私聊的文本交给情感陪伴后端处理，发送后端返回的回复。
+  - **模式**：`reactive`
+  - **参数**：`baseUrl`（后端根地址）、`machineCode`（后端 TG 频道生成的机器码）。使用方式见[插件说明](./emotional_partner/README.md)。
+
 详细插件开发指南与 API 说明请查阅：[TG-SignPulse 官方文档 - 自定义 Action 插件扩展机制](../docs/guide/plugins.md)。

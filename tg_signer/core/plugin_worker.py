@@ -9,6 +9,7 @@ import json
 import os
 import signal
 import sys
+import threading
 import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Union
@@ -536,12 +537,42 @@ async def run_worker_loop(
 
     if reader is None or writer is None:
         r = asyncio.StreamReader()
-        protocol = asyncio.StreamReaderProtocol(r)
-        await loop.connect_read_pipe(lambda: protocol, sys.stdin)
-        w_transport, w_protocol = await loop.connect_write_pipe(
-            asyncio.streams.FlowControlMixin, sys.stdout
-        )
-        writer = asyncio.StreamWriter(w_transport, w_protocol, None, loop)
+        if sys.platform == "win32":
+            # Windows 子进程的标准管道不保证支持 IOCP；使用阻塞读取线程，
+            # 避免 Proactor 对普通匿名管道调用 CreateIoCompletionPort 失败。
+            stdin_fd = sys.stdin.fileno()
+
+            def read_stdin() -> None:
+                try:
+                    while chunk := os.read(stdin_fd, 8192):
+                        loop.call_soon_threadsafe(r.feed_data, chunk)
+                except (OSError, RuntimeError):
+                    pass
+                finally:
+                    if not loop.is_closed():
+                        try:
+                            loop.call_soon_threadsafe(r.feed_eof)
+                        except RuntimeError:
+                            pass
+
+            threading.Thread(target=read_stdin, daemon=True).start()
+
+            class PipeWriter:
+                def write(self, data: bytes) -> None:
+                    sys.stdout.buffer.write(data)
+                    sys.stdout.buffer.flush()
+
+                async def drain(self) -> None:
+                    pass
+
+            writer = PipeWriter()
+        else:
+            protocol = asyncio.StreamReaderProtocol(r)
+            await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+            w_transport, w_protocol = await loop.connect_write_pipe(
+                asyncio.streams.FlowControlMixin, sys.stdout
+            )
+            writer = asyncio.StreamWriter(w_transport, w_protocol, None, loop)
         reader = r
 
     req_id = 0

@@ -1,0 +1,122 @@
+"""将指定 Telegram 私聊消息交给情感陪伴后端处理。"""
+
+from urllib.parse import urlsplit
+
+import httpx
+
+from tg_signer.core.plugins import PluginContext, PluginRegistry
+
+PERMISSIONS = ["message_read", "message_write", "network"]
+PARAMS_SCHEMA = [
+    {
+        "name": "baseUrl",
+        "label": "后端地址 (baseUrl)",
+        "type": "string",
+        "default": "",
+        "placeholder": "https://ai.example.com",
+        "description": "可信情感陪伴后端的根地址，不含 API 路径。",
+    },
+    {
+        "name": "machineCode",
+        "label": "机器码",
+        "type": "string",
+        "default": "",
+        "description": "后端 TG 频道生成的机器码，每个 Telegram 账号单独配置。",
+    },
+]
+
+
+@PluginRegistry.register(
+    name="emotional_partner",
+    mode="reactive",
+    description="情感陪伴 AI 回复：转发私聊消息到后端并发送 AI 回复。",
+    version="1.0.0",
+    author="TG-SignPulse",
+    context_version=2,
+    plugin_api="2.0",
+    min_app_version="2.8.0",
+    permissions=PERMISSIONS,
+    params_schema=PARAMS_SCHEMA,
+)
+async def emotional_partner_handler(ctx: PluginContext) -> bool:
+    message = ctx.message
+    user = getattr(message, "from_user", None)
+    chat = getattr(message, "chat", None)
+    text = (getattr(message, "text", None) or "").strip()
+    if (
+        not text
+        or not user
+        or not chat
+        or getattr(message, "outgoing", False)
+        or getattr(user, "is_self", False)
+        or getattr(user, "is_bot", False)
+        or str(chat.type).lower().split(".")[-1] != "private"
+        or str(chat.id) != str(ctx.chat_id)
+        or str(user.id) != str(chat.id)
+        or not message.id
+    ):
+        return False
+
+    base_url = str(ctx.params.get("baseUrl") or "").strip().rstrip("/")
+    machine_code = str(ctx.params.get("machineCode") or "").strip()
+    try:
+        url = urlsplit(base_url)
+        if (
+            url.scheme not in ("http", "https")
+            or not url.hostname
+            or url.username
+            or url.password
+            or url.query
+            or url.fragment
+            or not machine_code
+        ):
+            raise ValueError("invalid configuration")
+    except ValueError:
+        ctx.log("请配置有效的后端地址和机器码。", level="ERROR")
+        return False
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=90.0, follow_redirects=False, trust_env=False
+        ) as client:
+            response = await client.post(
+                f"{base_url}/api/v1/tg-bridge/messages",
+                headers={"Authorization": f"Bearer {machine_code}"},
+                json={
+                    "chatId": str(chat.id),
+                    "messageId": str(message.id),
+                    "text": text,
+                },
+            )
+            if response.status_code != 200:
+                hint = (
+                    "；请检查后端 AI 模型配置与日志"
+                    if response.status_code == 502
+                    else ""
+                )
+                ctx.log(
+                    f"TG 后端请求失败：HTTP {response.status_code}{hint}",
+                    level="WARNING",
+                )
+                return False
+            raw_replies = response.json()["data"]["replies"]
+            if not isinstance(raw_replies, list):
+                raise ValueError("invalid replies")
+            replies = []
+            for reply in raw_replies:
+                if not isinstance(reply, str):
+                    raise ValueError("invalid reply")
+                if reply.strip():
+                    replies.append(reply.strip())
+            if not replies:
+                ctx.log("TG 后端本轮无需回复（主动沉默、黑名单或重复消息）。")
+                return True
+        for reply in replies:
+            for offset in range(0, len(reply), 2000):
+                await ctx.send_message(
+                    reply[offset : offset + 2000], parse_mode="disabled"
+                )
+        return True
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        ctx.log("TG 后端连接失败或回复格式无效。", level="ERROR")
+        return False

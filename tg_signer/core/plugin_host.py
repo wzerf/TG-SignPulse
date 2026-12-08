@@ -465,6 +465,12 @@ class PluginProcessHost:
                 try:
                     call_params = dict(params)
                     self._check_rpc_grant(method, call_params)
+                    if method in ("reply", "send_message") and isinstance(
+                        call_params.get("parse_mode"), str
+                    ):
+                        from pyrogram.enums import ParseMode
+
+                        call_params["parse_mode"] = ParseMode(call_params["parse_mode"])
 
                     async def _invoke() -> Any:
                         if method == "reply":

@@ -1104,9 +1104,8 @@ async def execute_continue_action(
     action_id = int(action.get("action"))
     # 排障明细只在 debug 输出：WARNING 级全量 dump 会淹没真警告并泄露消息内容
     logger.debug(
-        "[CONTINUE_ACTION_ENTRY] action_id=%s | action=%s | source_message=%s",
+        "[CONTINUE_ACTION_ENTRY] action_id=%s | source_message=%s",
         action_id,
-        action,
         "present" if source_message else "None",
     )
     kwargs: Dict[str, Any] = {}

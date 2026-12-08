@@ -52,6 +52,8 @@ def serialize_message_for_worker(msg: Any) -> Optional[Dict[str, Any]]:
             "username": getattr(msg.from_user, "username", None),
             "first_name": getattr(msg.from_user, "first_name", None),
             "last_name": getattr(msg.from_user, "last_name", None),
+            "is_self": bool(getattr(msg.from_user, "is_self", False)),
+            "is_bot": bool(getattr(msg.from_user, "is_bot", False)),
         }
 
     buttons: List[List[Dict[str, Any]]] = []
@@ -121,6 +123,7 @@ def serialize_message_for_worker(msg: Any) -> Optional[Dict[str, Any]]:
 
     return {
         "id": getattr(msg, "id", None),
+        "outgoing": bool(getattr(msg, "outgoing", False)),
         "text": getattr(msg, "text", None),
         "caption": getattr(msg, "caption", None),
         "date": date_val,
@@ -153,6 +156,8 @@ class ProxyUser:
         self.username = data.get("username")
         self.first_name = data.get("first_name")
         self.last_name = data.get("last_name")
+        self.is_self = data.get("is_self", False)
+        self.is_bot = data.get("is_bot", False)
 
     def __repr__(self) -> str:
         return f"ProxyUser(id={self.id}, username={self.username!r})"
@@ -176,6 +181,7 @@ class ProxyMessage:
         self._data = data or {}
         self._rpc = rpc
         self.id = self._data.get("id")
+        self.outgoing = self._data.get("outgoing", False)
         self.text = self._data.get("text")
         self.caption = self._data.get("caption")
         self.date = self._data.get("date")
