@@ -1,6 +1,8 @@
 import asyncio
+import base64
 import importlib.util
 import json
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -179,6 +181,88 @@ def test_proxy_message_exposes_direction_flags():
     assert ParseMode("disabled") is ParseMode.DISABLED
 
 
+def build_photo_ctx(*, rpc, caption=None):
+    message = ProxyMessage(
+        {
+            "id": 10,
+            "text": None,
+            "caption": caption,
+            "photo": {"file_id": "photo-id", "width": 100, "height": 80},
+            "chat": {"id": 1001, "title": None, "type": "private"},
+            "from_user": {"id": 1001, "username": "u"},
+            "outgoing": False,
+        },
+        rpc=rpc,
+    )
+    ctx = MagicMock()
+    ctx.message = message
+    ctx.chat_id = 1001
+    ctx.params = dict(PARAMS)
+    ctx.log = MagicMock()
+    ctx.send_message = AsyncMock()
+    return ctx
+
+
+@pytest.mark.asyncio
+async def test_forwards_photo_only_with_base64_payload():
+    handler = load_handler()
+    encoded = base64.b64encode(b"jpeg-bytes").decode("ascii")
+    rpc = AsyncMock(
+        return_value={"mimeType": "image/jpeg", "base64": encoded, "size": 10}
+    )
+    ctx = build_photo_ctx(rpc=rpc)
+    client = MagicMock()
+    client.post = AsyncMock(
+        return_value=http_response({"data": {"replies": ["看到了"]}})
+    )
+
+    with (
+        patch("httpx.AsyncClient") as factory,
+        patch.dict(handler.__globals__, sleep=AsyncMock()),
+    ):
+        factory.return_value.__aenter__.return_value = client
+        assert await handler(ctx) is True
+
+    payload = client.post.await_args.kwargs["json"]
+    assert payload["text"] == ""
+    assert payload["image"]["mimeType"] == "image/jpeg"
+    assert payload["image"]["base64"] == encoded
+    assert payload["image"]["width"] == 100
+    rpc.assert_awaited_once_with("download_media", message_id=10)
+    ctx.send_message.assert_awaited_once_with("看到了", parse_mode="disabled")
+
+
+@pytest.mark.asyncio
+async def test_photo_caption_is_sent_as_text_with_image():
+    handler = load_handler()
+    rpc = AsyncMock(
+        return_value={"mimeType": "image/jpeg", "base64": "aW1n", "size": 3}
+    )
+    ctx = build_photo_ctx(rpc=rpc, caption="看看这个")
+    client = MagicMock()
+    client.post = AsyncMock(return_value=http_response({"data": {"replies": []}}))
+
+    with patch("httpx.AsyncClient") as factory:
+        factory.return_value.__aenter__.return_value = client
+        assert await handler(ctx) is True
+
+    payload = client.post.await_args.kwargs["json"]
+    assert payload["text"] == "看看这个"
+    assert "image" in payload
+
+
+@pytest.mark.asyncio
+async def test_photo_download_failure_without_text_skips_request():
+    handler = load_handler()
+    rpc = AsyncMock(side_effect=RuntimeError("PLUGIN_MEDIA_TOO_LARGE"))
+    ctx = build_photo_ctx(rpc=rpc)
+
+    with patch("httpx.AsyncClient") as factory:
+        assert await handler(ctx) is False
+    factory.assert_not_called()
+    ctx.send_message.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_empty_success_is_intentional_silence():
     handler = load_handler()
@@ -242,3 +326,69 @@ async def test_real_worker_bridge_round_trip():
     finally:
         server.close()
         await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_real_worker_bridge_forwards_large_photo_bytes():
+    """图片走 download_media RPC，且 base64 超过默认 64KB IPC 行限制仍可送达。"""
+    captured = {}
+    image_bytes = b"\xff\xd8" + b"x" * 200_000
+
+    async def respond(reader, writer):
+        headers = await reader.readuntil(b"\r\n\r\n")
+        length = next(
+            int(line.split(b":", 1)[1])
+            for line in headers.split(b"\r\n")
+            if line.lower().startswith(b"content-length:")
+        )
+        payload = json.loads(await reader.readexactly(length))
+        captured.update(payload)
+        body = json.dumps({"data": {"replies": []}}).encode()
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+            + body
+        )
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(respond, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    raw = SimpleNamespace(
+        id=10,
+        text=None,
+        caption=None,
+        chat=SimpleNamespace(id=123, type="private"),
+        from_user=SimpleNamespace(id=123, is_self=False, is_bot=False),
+        outgoing=False,
+        photo=SimpleNamespace(
+            file_id="photo-file-id",
+            file_unique_id="unique-id",
+            width=1280,
+            height=720,
+            file_size=len(image_bytes),
+        ),
+    )
+    app = SimpleNamespace(
+        send_message=AsyncMock(return_value=None),
+        download_media=AsyncMock(return_value=BytesIO(image_bytes)),
+    )
+    ctx = PluginContext(
+        app=app,
+        chat_id=123,
+        message=raw,
+        params={"baseUrl": f"http://127.0.0.1:{port}", "machineCode": "testing"},
+    )
+    try:
+        PluginRegistry.load_plugins_from_dir(PLUGIN_FILE.parent.parent)
+        host = PluginProcessHost("emotional_partner", ctx=ctx, timeout=15.0)
+        assert await host.execute() is True
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert captured["text"] == ""
+    assert base64.b64decode(captured["image"]["base64"]) == image_bytes
+    assert captured["image"]["width"] == 1280
+    app.download_media.assert_awaited_once_with("photo-file-id", in_memory=True)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import re
 import signal
@@ -42,6 +43,39 @@ except ImportError:
 
 _active_worker_lock = threading.Lock()
 _active_worker_processes: set[Any] = set()
+
+# 图片通过 IPC 以 base64 传给插件；限制单张图片体积，避免阻塞管道或撑爆内存。
+PLUGIN_MEDIA_MAX_BYTES_DEFAULT = 6 * 1024 * 1024
+PLUGIN_MEDIA_MAX_BYTES_CEILING = 10 * 1024 * 1024
+
+
+def plugin_media_max_bytes() -> int:
+    """读取单张图片的字节上限；<=0 表示禁用图片转发。"""
+    raw = os.environ.get("PLUGIN_MEDIA_MAX_BYTES")
+    if raw is None or str(raw).strip() == "":
+        return PLUGIN_MEDIA_MAX_BYTES_DEFAULT
+    try:
+        value = int(raw.strip())
+    except (TypeError, ValueError):
+        return PLUGIN_MEDIA_MAX_BYTES_DEFAULT
+    if value <= 0:
+        return 0
+    return min(value, PLUGIN_MEDIA_MAX_BYTES_CEILING)
+
+
+def _read_downloaded_bytes(buffer: Any) -> bytes:
+    """归一化 Pyrogram download_media(in_memory=True) 的返回值。"""
+    if isinstance(buffer, (bytes, bytearray)):
+        return bytes(buffer)
+    if hasattr(buffer, "read"):
+        try:
+            if hasattr(buffer, "seek"):
+                buffer.seek(0)
+            data = buffer.read()
+        except (OSError, ValueError):
+            return b""
+        return bytes(data) if isinstance(data, (bytes, bytearray)) else b""
+    return b""
 
 
 def register_worker_process(proc: Any) -> None:
@@ -281,7 +315,7 @@ class PluginProcessHost:
         meta = PluginRegistry.get(self.plugin_name)
         source_path = getattr(meta, "source_path", None) if meta else None
         if is_whitelisted_legacy_plugin(source_path, self.plugin_name):
-            if method != "request_web_view":
+            if method not in ("request_web_view", "download_media"):
                 return
         else:
             context_version = getattr(meta, "context_version", 1) if meta else 1
@@ -306,7 +340,7 @@ class PluginProcessHost:
             required = "reactions"
         elif method == "request_web_view":
             required = "web_app"
-        elif method in ("get_messages", "read_chat_history"):
+        elif method in ("get_messages", "read_chat_history", "download_media"):
             required = "message_read"
         elif method in (
             "send_chat_action",
@@ -362,6 +396,49 @@ class PluginProcessHost:
         params["from_chat_id"] = ctx.chat_id
         params["message_ids"] = mids
         return params
+
+    async def _download_trigger_photo(
+        self, message_id: int
+    ) -> Optional[Dict[str, Any]]:
+        """下载触发消息自带的单张图片，编码为 base64 返回给插件 Worker。
+
+        仅允许下载当前触发消息的媒体，插件无法通过 message_id 越过上下文读取
+        其他会话或其他消息的内容。体积超过上限时抛错，由插件降级为纯文本。
+        """
+        message = getattr(self.ctx, "message", None)
+        if message_id is None or message_id != getattr(message, "id", None):
+            raise PermissionError("仅允许下载当前触发消息的图片")
+        photo = getattr(message, "photo", None)
+        if message is None or photo is None:
+            return None
+
+        max_bytes = plugin_media_max_bytes()
+        if max_bytes <= 0:
+            raise ValueError("PLUGIN_MEDIA_DISABLED")
+
+        declared_size = getattr(photo, "file_size", None)
+        if isinstance(declared_size, int) and declared_size > max_bytes:
+            raise ValueError(
+                f"PLUGIN_MEDIA_TOO_LARGE: {declared_size} > {max_bytes} bytes"
+            )
+
+        file_id = getattr(photo, "file_id", None)
+        download = getattr(getattr(self.ctx, "app", None), "download_media", None)
+        if not file_id or not callable(download):
+            raise PluginNotSupportedError("PLUGIN_MEDIA_UNAVAILABLE")
+
+        buffer = await download(file_id, in_memory=True)
+        data = _read_downloaded_bytes(buffer)
+        if not data:
+            return None
+        if len(data) > max_bytes:
+            raise ValueError(f"PLUGIN_MEDIA_TOO_LARGE: {len(data)} > {max_bytes} bytes")
+
+        return {
+            "mimeType": "image/jpeg",
+            "size": len(data),
+            "base64": base64.b64encode(data).decode("ascii"),
+        }
 
     async def execute(self) -> Any:
         start_time = time.perf_counter()
@@ -558,6 +635,10 @@ class PluginProcessHost:
                             )
                             return await self.ctx.forward_messages(
                                 target_cid, **forward_kwargs
+                            )
+                        elif method == "download_media":
+                            return await self._download_trigger_photo(
+                                call_params.get("message_id")
                             )
                         elif method == "request_web_view":
                             return await self.ctx.request_web_view(**call_params)

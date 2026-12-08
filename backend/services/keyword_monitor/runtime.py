@@ -80,12 +80,39 @@ _SEEN_PERSIST_INTERVAL = 30.0
 _PARTNER_QUIET_SECONDS = 3.0
 _PARTNER_MAX_WAIT_SECONDS = 10.0
 _PARTNER_MAX_BATCH = 20
+# 纯图片（无文字/说明）没有可匹配文本，用占位符走关键词匹配与日志展示。
+_MEDIA_ONLY_TEXT = "[图片]"
 
 
 @dataclass
 class _PartnerBatch:
     pending: list[tuple[float, Message, Dict[str, str]]] = field(default_factory=list)
     task: Optional[asyncio.Task] = None
+
+
+def _is_emotional_partner_rule(rule: KeywordMonitorRule) -> bool:
+    """规则是否只有 emotional_partner 一个后续动作（支持图片与连发合并）。"""
+    actions = continue_actions(rule.action)
+    return (
+        str(rule.action.get("push_channel") or "").strip() == "continue"
+        and len(actions) == 1
+        and int(actions[0].get("action")) == 99
+        and str(actions[0].get("plugin_name") or "").strip() == "emotional_partner"
+    )
+
+
+def _accepts_photo_only(rule: KeywordMonitorRule) -> bool:
+    return (
+        _is_emotional_partner_rule(rule)
+        and (rule.action.get("match_mode") or "contains").strip() in ANY_MATCH_MODES
+    )
+
+
+def _listener_message_filter(rules: list[KeywordMonitorRule]):
+    message_filter = filters.text | filters.caption
+    if any(_accepts_photo_only(rule) for rule in rules):
+        message_filter |= filters.photo
+    return message_filter
 
 
 class KeywordMonitorService:
@@ -560,23 +587,30 @@ class KeywordMonitorService:
         try:
             from backend.services.config import get_config_service
 
-            text = _message_text(message)
-            if not text:
+            raw_text = _message_text(message)
+            media_only = not raw_text and bool(getattr(message, "photo", None))
+            if not raw_text and not media_only:
                 return
+            text = raw_text or _MEDIA_ONLY_TEXT
             chat_id = getattr(message.chat, "id", None)
             if chat_id is None:
                 return
+            message_rules = select_rules_for_message(
+                self._rules,
+                account_name=account_name,
+                chat_id=chat_id,
+            )
+            if media_only:
+                # 占位符仅供日志展示，不允许它触发其他文本规则。
+                message_rules = [r for r in message_rules if _accepts_photo_only(r)]
+                if not message_rules:
+                    return
             # 重启/重连后 Telegram 会补投停机期间的旧消息，按已处理水位跳过
             if self._is_seen_message(
                 account_name, chat_id, getattr(message, "id", None)
             ):
                 return
             message_thread_id = self._message_thread_id(message)
-            message_rules = select_rules_for_message(
-                self._rules,
-                account_name=account_name,
-                chat_id=message.chat.id,
-            )
             if not message_rules:
                 return
             is_self_message = _message_is_self(message)
@@ -885,17 +919,15 @@ class KeywordMonitorService:
         variables: Dict[str, str],
     ) -> None:
         """继续动作通道：命中后按规则顺序执行配置的后续动作。"""
-        actions = continue_actions(rule.action)
-        if (
-            len(actions) == 1
-            and int(actions[0]["action"]) == 99
-            and str(actions[0].get("plugin_name") or "").strip() == "emotional_partner"
-        ):
+        if _is_emotional_partner_rule(rule):
             # 与插件的私聊文本过滤保持一致，避免将自身或机器人消息混入批次。
             chat = message.chat
             user = message.from_user
+            has_text = bool((getattr(message, "text", None) or "").strip())
+            # 纯图片没有 text，但同样应当进入 AI；有说明文字的图片沿用 caption。
+            has_photo = bool(getattr(message, "photo", None))
             if (
-                not (getattr(message, "text", None) or "").strip()
+                (not has_text and not has_photo)
                 or not user
                 or getattr(message, "outgoing", False)
                 or getattr(user, "is_self", False)
@@ -945,20 +977,52 @@ class KeywordMonitorService:
                     await asyncio.sleep(deadline - loop.time())
                     continue
 
-                pending = sorted(
-                    batch.pending[:_PARTNER_MAX_BATCH], key=lambda item: item[1].id
-                )
-                del batch.pending[:_PARTNER_MAX_BATCH]
-                _, message, variables = pending[-1]
+                batch.pending.sort(key=lambda item: item[1].id)
+                # 桥接接口每次只接收一张图，遇到第二张图片时拆成下一轮，
+                # 而不是把前面的图片静默丢弃。
+                count = 0
+                has_photo = False
+                for _, candidate, _ in batch.pending[:_PARTNER_MAX_BATCH]:
+                    if getattr(candidate, "photo", None):
+                        if has_photo:
+                            break
+                        has_photo = True
+                    count += 1
+                pending = batch.pending[:count]
+                del batch.pending[:count]
+                _, last_message, variables = pending[-1]
                 if len(pending) > 1:
-                    text = "\n".join(item[1].text.strip() for item in pending)
-                    # 不修改原始 Telegram 消息；沿用最后一条真实消息 ID 作为请求标识。
-                    message = copy(message)
-                    message.text = text
-                    variables = {**variables, "message": text, "text": text}
-                    self._append_rule_log(
-                        rule, f"情感陪伴：合并 {len(pending)} 条连续消息"
+                    text = "\n".join(
+                        part
+                        for part in (_message_text(item[1]).strip() for item in pending)
+                        if part
                     )
+                    # 本轮含图片时以该带图消息为底，避免合并后丢图；
+                    # 纯文本轮次仍沿用最后一条消息，保持既有 messageId 语义。
+                    media_message = next(
+                        (
+                            item[1]
+                            for item in reversed(pending)
+                            if getattr(item[1], "photo", None)
+                        ),
+                        None,
+                    )
+                    # 不修改原始 Telegram 消息；沿用真实消息 ID 作为请求标识。
+                    message = copy(media_message or last_message)
+                    message.text = text
+                    variables = {
+                        **variables,
+                        "message": text,
+                        "text": text,
+                        "message_id": str(message.id),
+                    }
+                    self._append_rule_log(
+                        rule,
+                        f"情感陪伴：合并 {len(pending)} 条连续消息"
+                        + ("（含图片）" if media_message is not None else ""),
+                    )
+                else:
+                    message = last_message
                 try:
                     await self._execute_continue_actions(
                         account_name=key[0],
@@ -1184,7 +1248,7 @@ class KeywordMonitorService:
                     ) -> None:
                         await self._on_message(name, client, message)
 
-                    message_filter = filters.text | filters.caption
+                    message_filter = _listener_message_filter(account_rules)
                     if not has_all_chats:
                         message_filter = filters.chat(chat_ids) & message_filter
 

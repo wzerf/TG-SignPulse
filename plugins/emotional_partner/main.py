@@ -1,5 +1,6 @@
 """将指定 Telegram 私聊消息交给情感陪伴后端处理。"""
 
+import base64
 from asyncio import sleep
 from urllib.parse import urlsplit
 
@@ -36,8 +37,8 @@ PARAMS_SCHEMA = [
 @PluginRegistry.register(
     name="emotional_partner",
     mode="reactive",
-    description="情感陪伴 AI 回复：转发私聊消息到后端并发送 AI 回复。",
-    version="1.0.0",
+    description="情感陪伴 AI 回复：转发私聊文本/图片到后端并发送 AI 回复。",
+    version="1.1.0",
     author="TG-SignPulse",
     context_version=2,
     plugin_api="2.0",
@@ -49,9 +50,14 @@ async def emotional_partner_handler(ctx: PluginContext) -> bool:
     message = ctx.message
     user = getattr(message, "from_user", None)
     chat = getattr(message, "chat", None)
-    text = (getattr(message, "text", None) or "").strip()
+    photo = getattr(message, "photo", None)
+    text = (
+        getattr(message, "text", None)
+        or (getattr(message, "caption", None) if photo is not None else None)
+        or ""
+    ).strip()
     if (
-        not text
+        (not text and photo is None)
         or not user
         or not chat
         or getattr(message, "outgoing", False)
@@ -82,6 +88,19 @@ async def emotional_partner_handler(ctx: PluginContext) -> bool:
         ctx.log("请配置有效的后端地址和机器码。", level="ERROR")
         return False
 
+    image = await _download_photo_payload(ctx, message)
+    if photo is not None and image is None and not text:
+        ctx.log("图片下载失败且没有文字，已跳过本轮 AI 回复。", level="WARNING")
+        return False
+    payload = {
+        "chatId": str(chat.id),
+        "messageId": str(message.id),
+        "text": text,
+    }
+    if image is not None:
+        payload["image"] = image
+        ctx.log("TG 图片下载完成，正在转发至情感陪伴后端。")
+
     try:
         async with httpx.AsyncClient(
             timeout=90.0, follow_redirects=False, trust_env=False
@@ -89,18 +108,15 @@ async def emotional_partner_handler(ctx: PluginContext) -> bool:
             response = await client.post(
                 f"{base_url}/api/v1/tg-bridge/messages",
                 headers={"Authorization": f"Bearer {machine_code}"},
-                json={
-                    "chatId": str(chat.id),
-                    "messageId": str(message.id),
-                    "text": text,
-                },
+                json=payload,
             )
             if response.status_code != 200:
-                hint = (
-                    "；请检查后端 AI 模型配置与日志"
-                    if response.status_code == 502
-                    else ""
-                )
+                hint = {
+                    502: "；请检查后端 AI 模型配置与日志",
+                    413: "；图片可能超过后端大小限制",
+                }.get(response.status_code, "")
+                if image is not None and response.status_code in (400, 422):
+                    hint = "；请确认后端已升级到支持图片的版本"
                 ctx.log(
                     f"TG 后端请求失败：HTTP {response.status_code}{hint}",
                     level="WARNING",
@@ -139,3 +155,33 @@ async def emotional_partner_handler(ctx: PluginContext) -> bool:
     except (httpx.HTTPError, ValueError, KeyError, TypeError):
         ctx.log("TG 后端连接失败或回复格式无效。", level="ERROR")
         return False
+
+
+async def _download_photo_payload(ctx: PluginContext, message) -> dict | None:
+    """下载触发消息的图片并编码为后端可接收的 base64 负载。"""
+    photo = getattr(message, "photo", None)
+    if photo is None:
+        return None
+    try:
+        data = await message.download(in_memory=True)
+    except Exception as exc:
+        reason = str(exc)
+        if "PLUGIN_MEDIA_TOO_LARGE" in reason:
+            hint = "图片超过大小限制"
+        elif "PLUGIN_MEDIA_DISABLED" in reason:
+            hint = "图片转发已禁用"
+        else:
+            hint = type(exc).__name__
+        ctx.log(f"图片下载失败：{hint}", level="WARNING")
+        return None
+    if hasattr(data, "getvalue"):
+        data = data.getvalue()
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        ctx.log("图片下载失败：返回的数据为空。", level="WARNING")
+        return None
+    return {
+        "mimeType": "image/jpeg",
+        "base64": base64.b64encode(bytes(data)).decode("ascii"),
+        "width": getattr(photo, "width", None),
+        "height": getattr(photo, "height", None),
+    }

@@ -1014,6 +1014,8 @@ async def execute_custom_plugin_continue_action(
     action: Dict[str, Any],
     source_message: Optional[Message] = None,
     timeout: Optional[float] = None,
+    *,
+    log_rule: Optional[KeywordMonitorRule] = None,
 ) -> bool:
     """执行自定义插件后续动作（action_id = 99）。"""
     plugin_name = str(action.get("plugin_name") or "").strip()
@@ -1064,6 +1066,12 @@ async def execute_custom_plugin_continue_action(
             timeout=action_timeout,
             trigger_type="reactive",
         )
+        if plugin_name == "emotional_partner" and log_rule is not None:
+            # 在任务日志中明确区分图片传输、后端失败和后端空回复。
+            for line in plugin_res.logs:
+                detail = line.partition("] ")[2]
+                if detail.startswith(("TG 图片", "TG 后端", "图片下载", "请配置有效")):
+                    service._append_rule_log(log_rule, detail[:200])
         if not plugin_res.success:
             logger.error(
                 "Keyword monitor subprocess plugin '%s' execution failed: %s",
@@ -1096,6 +1104,7 @@ async def execute_continue_action(
     account_name: str = "",
     task_name: str = "",
     match_action: Optional[Dict[str, Any]] = None,
+    log_rule: Optional[KeywordMonitorRule] = None,
 ) -> bool:
     """执行单步继续动作。
 
@@ -1155,6 +1164,7 @@ async def execute_continue_action(
             action,
             source_message=source_message,
             timeout=timeout,
+            log_rule=log_rule,
         )
 
     action_timeout = timeout or read_positive_float_env(
@@ -1385,6 +1395,7 @@ async def execute_continue_actions(
                         account_name=account_name,
                         task_name=rule.task_name,
                         match_action=rule.action,
+                        log_rule=rule,
                     ),
                     timeout=action_timeout + 1,
                 )

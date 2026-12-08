@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from dataclasses import asdict
 from typing import Any, Callable, Dict, List, Optional, Union
+
+# 插件 IPC 单行 JSON 的读取上限。图片以 base64 走 download_media RPC 返回，
+# 默认 64KB 的 StreamReader 限制会在图片消息上直接抛 ValueError 截断链路。
+PLUGIN_IPC_STREAM_LIMIT = 16 * 1024 * 1024
 
 
 def serialize_plugin_identity(identity: Any) -> Optional[Dict[str, Any]]:
@@ -121,6 +126,17 @@ def serialize_message_for_worker(msg: Any) -> Optional[Dict[str, Any]]:
             "from_user": rt_user_dict,
         }
 
+    photo_dict = None
+    photo = getattr(msg, "photo", None)
+    if isinstance(getattr(photo, "file_id", None), str):
+        photo_dict = {
+            "file_id": getattr(photo, "file_id", None),
+            "file_unique_id": getattr(photo, "file_unique_id", None),
+            "width": getattr(photo, "width", None),
+            "height": getattr(photo, "height", None),
+            "file_size": getattr(photo, "file_size", None),
+        }
+
     return {
         "id": getattr(msg, "id", None),
         "outgoing": bool(getattr(msg, "outgoing", False)),
@@ -131,6 +147,7 @@ def serialize_message_for_worker(msg: Any) -> Optional[Dict[str, Any]]:
         "reply_to_message": reply_to_dict,
         "chat": chat_dict,
         "from_user": user_dict,
+        "photo": photo_dict,
         "buttons": buttons,
     }
 
@@ -172,6 +189,21 @@ class ProxyButton:
         return f"ProxyButton(text={self.text!r}, data={self.data!r})"
 
 
+class ProxyPhoto:
+    """Worker 进程内的图片元数据代理（字节内容通过 download() RPC 获取）。"""
+
+    def __init__(self, data: Optional[Dict[str, Any]]):
+        data = data or {}
+        self.file_id = data.get("file_id")
+        self.file_unique_id = data.get("file_unique_id")
+        self.width = data.get("width")
+        self.height = data.get("height")
+        self.file_size = data.get("file_size")
+
+    def __repr__(self) -> str:
+        return f"ProxyPhoto(file_id={self.file_id!r}, {self.width}x{self.height})"
+
+
 class ProxyMessage:
     """在 Worker 进程中模拟 pyrogram.types.Message 的轻量代理对象。"""
 
@@ -186,6 +218,9 @@ class ProxyMessage:
         self.caption = self._data.get("caption")
         self.date = self._data.get("date")
         self.reply_to_message_id = self._data.get("reply_to_message_id")
+        self.photo = (
+            ProxyPhoto(self._data.get("photo")) if self._data.get("photo") else None
+        )
         self.chat = ProxyChat(self._data.get("chat"))
         self.from_user = (
             ProxyUser(self._data.get("from_user"))
@@ -213,6 +248,24 @@ class ProxyMessage:
 
     def __repr__(self) -> str:
         return f"ProxyMessage(id={self.id}, text={self.text!r})"
+
+    async def download(
+        self,
+        *,
+        in_memory: bool = True,
+    ) -> Optional[bytes]:
+        """仅支持在内存中读取当前触发消息的图片字节。"""
+        if not in_memory:
+            raise RuntimeError("ONLY_IN_MEMORY_DOWNLOAD_SUPPORTED")
+        if not self._rpc:
+            raise RuntimeError("RPC client not attached to ProxyMessage")
+        res = await self._rpc("download_media", message_id=self.id)
+        if not isinstance(res, dict):
+            return None
+        encoded = res.get("base64")
+        if not isinstance(encoded, str) or not encoded:
+            return None
+        return base64.b64decode(encoded)
 
     async def reply(self, text: str, **kwargs: Any) -> Any:
         if not self._rpc:

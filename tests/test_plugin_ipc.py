@@ -1,5 +1,9 @@
+import base64
 import datetime
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
 
 from tg_signer.core.plugin_ipc import (
     ProxyButton,
@@ -225,3 +229,52 @@ def test_serialize_reply_to_message_and_raw_text():
     assert proxy.reply_to_message.id == 5001
     assert proxy.reply_to_message.text == "Original question"
     assert proxy.reply_to_message.from_user.username == "author"
+
+
+@pytest.mark.asyncio
+async def test_serialize_photo_metadata_and_proxy_download():
+    raw = SimpleNamespace(
+        id=42,
+        text=None,
+        caption=None,
+        date=1710000000,
+        reply_to_message_id=None,
+        reply_to_message=None,
+        reply_markup=None,
+        chat=SimpleNamespace(id=1001, title=None, type="private"),
+        from_user=SimpleNamespace(id=1001, username="u", is_self=False, is_bot=False),
+        photo=SimpleNamespace(
+            file_id="photo-file-id",
+            file_unique_id="unique-id",
+            width=1280,
+            height=720,
+            file_size=2048,
+        ),
+    )
+
+    serialized = serialize_message_for_worker(raw)
+    assert serialized["photo"] == {
+        "file_id": "photo-file-id",
+        "file_unique_id": "unique-id",
+        "width": 1280,
+        "height": 720,
+        "file_size": 2048,
+    }
+
+    encoded = base64.b64encode(b"jpeg-bytes").decode("ascii")
+    rpc = AsyncMock(return_value={"mimeType": "image/jpeg", "base64": encoded})
+    proxy = ProxyMessage(serialized, rpc=rpc)
+    assert proxy.photo is not None
+    assert proxy.photo.file_id == "photo-file-id"
+    assert proxy.photo.width == 1280
+
+    data = await proxy.download(in_memory=True)
+    assert data == b"jpeg-bytes"
+    rpc.assert_awaited_once_with("download_media", message_id=42)
+
+
+@pytest.mark.asyncio
+async def test_proxy_download_requires_in_memory():
+    proxy = ProxyMessage({"id": 1, "photo": {"file_id": "f"}}, rpc=AsyncMock())
+    with pytest.raises(RuntimeError, match="ONLY_IN_MEMORY_DOWNLOAD_SUPPORTED"):
+        await proxy.download(in_memory=False)

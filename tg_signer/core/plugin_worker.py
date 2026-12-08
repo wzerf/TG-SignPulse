@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Union
 
 from tg_signer.core.plugin_ipc import (
+    PLUGIN_IPC_STREAM_LIMIT,
     ProxyMessage,
     decode_ipc_payload,
     encode_ipc_payload,
@@ -536,7 +537,7 @@ async def run_worker_loop(
     loop = asyncio.get_running_loop()
 
     if reader is None or writer is None:
-        r = asyncio.StreamReader()
+        r = asyncio.StreamReader(limit=PLUGIN_IPC_STREAM_LIMIT)
         if sys.platform == "win32":
             # Windows 子进程的标准管道不保证支持 IOCP；使用阻塞读取线程，
             # 避免 Proactor 对普通匿名管道调用 CreateIoCompletionPort 失败。
