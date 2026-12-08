@@ -178,3 +178,31 @@ def test_lookup_chat_username(tmp_path, monkeypatch):
     assert TelegramAccountsMixin._lookup_chat_username(123456, "test_acc") is None
     # 不存在的 id 返回 None
     assert TelegramAccountsMixin._lookup_chat_username(999999, "test_acc") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("small_result", [None, RuntimeError("small photo failed")])
+async def test_download_account_avatar_falls_back_to_big(small_result):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, call
+
+    from backend.services.telegram.accounts import TelegramAccountsMixin
+
+    svc = TelegramAccountsMixin()
+    svc.account_exists = MagicMock(return_value=True)
+    svc.verify_account_proxy = AsyncMock()
+    client = MagicMock()
+    client.get_me = AsyncMock(
+        return_value=SimpleNamespace(
+            photo=SimpleNamespace(small_file_id="small", big_file_id="big")
+        )
+    )
+    client.download_media = AsyncMock(side_effect=[small_result, BytesIO(b"photo")])
+    svc._build_account_client = MagicMock(return_value=(client, None))
+
+    assert await svc.download_account_avatar("avatar_acc") == b"photo"
+    assert client.download_media.await_args_list == [
+        call("small", in_memory=True),
+        call("big", in_memory=True),
+    ]

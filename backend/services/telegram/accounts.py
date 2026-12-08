@@ -418,15 +418,28 @@ class TelegramAccountsMixin:
                     if not me or not getattr(me, "photo", None):
                         return None
 
-                    # Download the small profile photo
-                    photo_bytes = await asyncio.wait_for(
-                        client.download_media(me.photo.small_file_id, in_memory=True),
-                        timeout=15,
-                    )
-                    if photo_bytes:
-                        photo_bytes.seek(0)
-                        return photo_bytes.read()
-                    return None
+                    # 小图不可用时尝试大图；已有头像但下载失败不是无头像。
+                    for file_id in (
+                        getattr(me.photo, "small_file_id", None),
+                        getattr(me.photo, "big_file_id", None),
+                    ):
+                        if not file_id:
+                            continue
+                        try:
+                            photo_bytes = await asyncio.wait_for(
+                                client.download_media(file_id, in_memory=True),
+                                timeout=10,
+                            )
+                            if photo_bytes:
+                                photo_bytes.seek(0)
+                                data = photo_bytes.read()
+                                if data:
+                                    return data
+                        except Exception:
+                            logger.debug(
+                                "账号头像下载失败，尝试下一尺寸", exc_info=True
+                            )
+                    raise RuntimeError("账号头像存在，但下载未返回图片数据")
         except Exception as e:
             # 瞬时错误（网络/限流/会话失效）不能与"无头像"混为一谈：抛出让路由层区分
             logger.warning("下载账号头像失败 %s: %s", account_name, e, exc_info=True)

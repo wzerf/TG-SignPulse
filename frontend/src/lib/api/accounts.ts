@@ -358,10 +358,10 @@ export const getRecentAccountLogs = (token: string, limit: number = 50) =>
 
 /**
  * 下载账号头像。复用 requestBlob 的鉴权与 401 跳转；失败时抛 ApiError，
- * 调用方按需 catch 回退到默认头像。
+ * 无可用头像时返回空 Blob（HTTP 204），调用方回退到默认头像。
  */
 export const fetchAccountAvatar = (token: string, accountName: string) =>
-  requestBlob(`/accounts/${encodeURIComponent(accountName)}/avatar`, {}, token);
+  requestBlob(`/accounts/${encodeURIComponent(accountName)}/avatar`, {}, token, MEDIUM_TIMEOUT_MS);
 
 /**
  * 导出指定账号的历史运行日志（TXT）。

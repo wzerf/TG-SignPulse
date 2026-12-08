@@ -121,14 +121,9 @@ const loadAccounts = async () => {
 const loadAvatar = async (acc: AccountUiItem) => {
   const token = getAuthToken()
   try {
-    let url = avatarCache.get(acc.name)
-    if (!url) {
-      const blob = await fetchAccountAvatar(token, acc.name)
-      if (disposed) return // 组件已卸载：不再创建 ObjectURL，避免 blob 泄漏
-      url = URL.createObjectURL(blob)
-      avatarCache.set(acc.name, url)
-    }
-    acc.avatarUrl = url
+    if (disposed) return
+    const url = await avatarCache.load(acc.name, () => fetchAccountAvatar(token, acc.name))
+    if (!disposed) acc.avatarUrl = url || ''
   } catch {
     // 头像下载失败/无头像：保留首字母占位，不影响列表
     devLog.info('头像加载失败，保留占位:', acc.name)

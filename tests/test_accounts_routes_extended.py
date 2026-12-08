@@ -653,25 +653,25 @@ class TestAvatarCache:
         # 第二次命中磁盘缓存，不再调用下载
         assert svc.download_account_avatar.await_count == 1
 
-    def test_no_avatar_marked_then_404_fast(self, api_client, db):  # noqa: F811
+    def test_no_avatar_marked_then_204_fast(self, api_client, db):  # noqa: F811
         token = _login(api_client)
         svc = _svc()
         svc.download_account_avatar.return_value = None
         with _patch_svc(svc):
             first = api_client.get("/api/accounts/ava_b/avatar", headers=_auth(token))
             second = api_client.get("/api/accounts/ava_b/avatar", headers=_auth(token))
-        assert first.status_code == 404
-        assert second.status_code == 404
-        # 标记生效后第二次直接 404，不再下载
+        assert first.status_code == 204 and first.content == b""
+        assert second.status_code == 204 and second.content == b""
+        # 标记生效后第二次直接返回空响应，不再下载
         assert svc.download_account_avatar.await_count == 1
 
-    def test_download_error_falls_back_404(self, api_client, db):  # noqa: F811
+    def test_download_error_falls_back_to_empty_response(self, api_client, db):  # noqa: F811
         token = _login(api_client)
         svc = _svc()
         svc.download_account_avatar.side_effect = RuntimeError("flood wait")
         with _patch_svc(svc):
             resp = api_client.get("/api/accounts/ava_c/avatar", headers=_auth(token))
-        assert resp.status_code == 404
+        assert resp.status_code == 204 and resp.content == b""
         # 瞬时错误不写"无头像"标记：下次请求仍会重试下载
         from backend.core.config import get_settings
 
@@ -967,7 +967,7 @@ class TestAvatarStaleCache:
         svc.download_account_avatar.return_value = None
         with _patch_svc(svc):
             first = api_client.get("/api/accounts/ava_f/avatar", headers=_auth(token))
-        assert first.status_code == 404
+        assert first.status_code == 204 and first.content == b""
         # 把无头像标记拨到 8 天前：应被视为过期并重新尝试下载
         from backend.core.config import get_settings
 

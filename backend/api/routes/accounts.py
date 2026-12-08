@@ -1038,9 +1038,9 @@ async def get_account_avatar(
     cache_file = avatar_cache_dir / f"{account_name}.jpg"
     no_avatar_marker = avatar_cache_dir / f"{account_name}.no_avatar"
 
-    # 如果已标记为无头像（7天内），直接返回 404
+    # 无头像是正常状态（标记有效期 5 分钟），返回空响应供前端显示占位
     if avatar_cache.marker_hits_no_avatar(no_avatar_marker):
-        raise HTTPException(status_code=404, detail="No avatar available")
+        return Response(status_code=204)
 
     # 如果缓存存在且不超过 7 天，直接返回
     cached = avatar_cache.read_cached_avatar(cache_file)
@@ -1066,7 +1066,8 @@ async def get_account_avatar(
         if stale is not None:
             return Response(content=stale, media_type="image/jpeg")
 
-    raise HTTPException(status_code=404, detail="No avatar available")
+    # 头像是可选资源；无可用图片时不返回错误响应。
+    return Response(status_code=204)
 
 
 @router.patch("/{account_name}", response_model=AccountUpdateResponse)
