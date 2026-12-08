@@ -686,6 +686,8 @@
     "unarchive": "Unarchive",
     "refreshMessages": "Refresh messages",
     "olderMessages": "Older messages",
+    "jumpToLatest": "Jump to latest messages",
+    "jumpToLatestUnread": "Jump to latest messages ({count} unread)",
     "noMessages": "No messages; refresh to load them",
     "loadingMessages": "Loading messages…",
     "download": "Download",

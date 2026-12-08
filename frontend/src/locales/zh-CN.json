@@ -686,6 +686,8 @@
     "unarchive": "取消归档",
     "refreshMessages": "刷新消息",
     "olderMessages": "较早消息",
+    "jumpToLatest": "回到最新消息",
+    "jumpToLatestUnread": "回到最新消息（{count} 条未读）",
     "noMessages": "暂无消息，点击刷新重新读取",
     "loadingMessages": "正在读取消息…",
     "download": "下载",

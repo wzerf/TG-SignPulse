@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch, onMounted, onUnmounted } from 'vue'
-import { Search, RefreshCw, Send, Paperclip, ArrowLeft, Archive, CheckCheck, Pencil, Trash2, Reply, Download, ShieldCheck, Copy, Check, Users, MessageSquare } from 'lucide-vue-next'
+import { computed, ref, watch, nextTick, onMounted, onUnmounted } from 'vue'
+import { Search, RefreshCw, Send, Paperclip, ArrowLeft, ArrowDown, Archive, CheckCheck, Pencil, Trash2, Reply, Download, ShieldCheck, Copy, Check, Users, MessageSquare } from 'lucide-vue-next'
 import { useRouter } from 'vue-router'
 import { usePanelAccount, errorText } from '../composables/usePanelAccount'
 import { useConfirm } from '../composables/useConfirm'
@@ -166,6 +166,21 @@ onMounted(async () => {
 const dialogs = ref<Dialog[]>([]), messages = ref<Message[]>([]), selected = ref<Dialog | null>(null), query = ref(''), archived = ref(false), text = ref(''), busy = ref(false), loading = ref(false), messagesLoading = ref(false), moreDialogs = ref(false), moreMessages = ref(false), reply = ref<Message | null>(null), editing = ref<Message | null>(null), file = ref<File | null>(null), fileInput = ref<HTMLInputElement | null>(null)
 let generation = 0, messageGeneration = 0, nextOffset = 0, before = 0, timer: ReturnType<typeof setTimeout> | undefined
 let messageAbort: AbortController | undefined
+const messageList = ref<HTMLElement | null>(null)
+const awayFromLatest = ref(false)
+
+function updateMessageScroll() {
+  const el = messageList.value
+  awayFromLatest.value = !!el && el.scrollHeight - el.clientHeight - el.scrollTop > 48
+}
+
+function jumpToLatest() {
+  const el = messageList.value
+  if (!el) return
+  el.scrollTop = el.scrollHeight
+  updateMessageScroll()
+}
+
 watch(account, () => { sessionInvalid.value = false }, { flush: 'sync' })
 const kind = ref<DialogKind>('all')
 const dialogKinds: { value: DialogKind; label: string }[] = [
@@ -198,6 +213,8 @@ async function loadDialogs(append = false, force = false) {
     const page = await listDialogs(account.value, query.value, append ? nextOffset : 0, archived.value, kind.value, force)
     if (gen !== generation) return
     dialogs.value = append ? [...dialogs.value, ...page.items] : page.items
+    const current = page.items.find(dialog => dialog.id === selected.value?.id)
+    if (current) selected.value = current
     nextOffset = page.next_offset ?? 0
     moreDialogs.value = page.has_more
     enforceMemoryLimit()
@@ -219,10 +236,22 @@ async function loadMessages(older = false, force = false) {
   try {
     const page = await listMessages(acc, chat, older ? before : 0, force, controller.signal)
     if (gen !== messageGeneration || account.value !== acc || selected.value?.id !== chat) return
+    const el = messageList.value
+    const oldHeight = el?.scrollHeight ?? 0
+    const oldTop = el?.scrollTop ?? 0
     messages.value = older ? [...page.items, ...messages.value] : page.items
     before = page.next_before_id ?? 0
     moreMessages.value = page.has_more
     enforceMemoryLimit()
+    await nextTick()
+    if (gen !== messageGeneration || account.value !== acc || selected.value?.id !== chat) return
+    const target = messageList.value
+    if (older && el && target === el) {
+      el.scrollTop = oldTop + el.scrollHeight - oldHeight
+      updateMessageScroll()
+    } else {
+      jumpToLatest()
+    }
   } catch (e) {
     if (gen === messageGeneration && !controller.signal.aborted) showError(e)
   } finally {
@@ -231,6 +260,7 @@ async function loadMessages(older = false, force = false) {
 }
 
 function choose(dialog: Dialog) {
+  awayFromLatest.value = false
   selected.value = dialog
   messages.value = []
   text.value = ''
@@ -331,6 +361,7 @@ async function action(value: string) {
   try {
     await dialogAction(acc, chat, value)
     if (!active || account.value !== acc) return
+    if (ownsSelection() && value === 'read' && selected.value) selected.value.unread_count = 0
     await loadDialogs(false, true)
     if (ownsSelection() && (value === 'archive' || value === 'unarchive')) selected.value = null
   } catch (cause) { if (ownsSelection()) showError(cause) }
@@ -587,21 +618,34 @@ function selectFile(event: Event) {
             <button class="panel-button" :title="selected.archived ? t('chats.unarchive') : t('chats.archive')" :aria-label="selected.archived ? t('chats.unarchive') : t('chats.archive')" @click="action(selected.archived ? 'unarchive' : 'archive')"><Archive :size="18" /></button>
             <button class="panel-button" :title="t('chats.refreshMessages')" :aria-label="t('chats.refreshMessages')" @click="loadMessages(false, true)"><RefreshCw :size="18" /></button>
           </header>
-          <div class="chat-messages">
-            <button v-if="moreMessages" class="panel-button mx-auto" @click="loadMessages(true)">{{ t('chats.olderMessages') }}</button>
-            <p v-if="messagesLoading && !messages.length" class="panel-empty" role="status">{{ t('chats.loadingMessages') }}</p>
-            <p v-else-if="!messages.length" class="panel-empty">{{ t('chats.noMessages') }}</p>
-            <article v-for="m in messages" :key="m.id" class="chat-bubble" :class="{ outgoing: m.outgoing }">
-              <p class="chat-sender">{{ m.sender_name }}</p>
-              <p class="whitespace-pre-wrap break-words">{{ m.text }}</p>
-              <button v-if="m.has_media" class="panel-button mt-2" @click="download(m)"><Download :size="14" />{{ t('chats.download') }} {{ m.media_type || t('chats.attachment') }}</button>
-              <div class="chat-message-tools">
-                <time>{{ formatDateTime(m.date, locale === 'en' ? 'en-US' : 'zh-CN') }}</time>
-                <button :aria-label="t('chats.reply')" :title="t('chats.reply')" @click="reply = m; editing = null"><Reply :size="14" /></button>
-                <button v-if="m.outgoing" :aria-label="t('chats.edit')" :title="t('chats.edit')" @click="editing = m; text = m.text; reply = null; clearSelectedFile()"><Pencil :size="14" /></button>
-                <button :aria-label="t('chats.delete')" :title="t('chats.delete')" @click="remove(m)"><Trash2 :size="14" /></button>
-              </div>
-            </article>
+          <div class="chat-message-area">
+            <div ref="messageList" class="chat-messages" @scroll.passive="updateMessageScroll">
+              <button v-if="moreMessages" class="panel-button mx-auto" :disabled="messagesLoading" @click="loadMessages(true)">{{ t('chats.olderMessages') }}</button>
+              <p v-if="messagesLoading && !messages.length" class="panel-empty" role="status">{{ t('chats.loadingMessages') }}</p>
+              <p v-else-if="!messages.length" class="panel-empty">{{ t('chats.noMessages') }}</p>
+              <article v-for="m in messages" :key="m.id" class="chat-bubble" :class="{ outgoing: m.outgoing }">
+                <p class="chat-sender">{{ m.sender_name }}</p>
+                <p class="whitespace-pre-wrap break-words">{{ m.text }}</p>
+                <button v-if="m.has_media" class="panel-button mt-2" @click="download(m)"><Download :size="14" />{{ t('chats.download') }} {{ m.media_type || t('chats.attachment') }}</button>
+                <div class="chat-message-tools">
+                  <time>{{ formatDateTime(m.date, locale === 'en' ? 'en-US' : 'zh-CN') }}</time>
+                  <button :aria-label="t('chats.reply')" :title="t('chats.reply')" @click="reply = m; editing = null"><Reply :size="14" /></button>
+                  <button v-if="m.outgoing" :aria-label="t('chats.edit')" :title="t('chats.edit')" @click="editing = m; text = m.text; reply = null; clearSelectedFile()"><Pencil :size="14" /></button>
+                  <button :aria-label="t('chats.delete')" :title="t('chats.delete')" @click="remove(m)"><Trash2 :size="14" /></button>
+                </div>
+              </article>
+            </div>
+            <button
+              v-if="awayFromLatest && messages.length"
+              type="button"
+              class="chat-jump-latest"
+              :aria-label="selected.unread_count ? t('chats.jumpToLatestUnread', { count: selected.unread_count }) : t('chats.jumpToLatest')"
+              :title="selected.unread_count ? t('chats.jumpToLatestUnread', { count: selected.unread_count }) : t('chats.jumpToLatest')"
+              @click="jumpToLatest"
+            >
+              <ArrowDown :size="20" aria-hidden="true" />
+              <span v-if="selected.unread_count" class="panel-badge chat-jump-count" aria-hidden="true">{{ selected.unread_count }}</span>
+            </button>
           </div>
           <form class="chat-compose" @submit.prevent="submit">
             <div v-if="reply || editing || file" class="panel-row mb-2 text-sm">

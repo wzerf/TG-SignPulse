@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
-import { ref } from 'vue'
+import { nextTick, ref } from 'vue'
 import i18n from '../i18n'
 import { useConfirm } from '../composables/useConfirm'
 
@@ -97,6 +97,71 @@ describe('chat page request ownership', () => {
     const [account, chat, before, force, signal] = api.listMessages.mock.calls.at(-1)!
     expect([account, chat, before, force]).toEqual(['alpha', '1', 0, true])
     expect(signal).toBeInstanceOf(AbortSignal)
+    wrapper.unmount()
+  })
+
+  it('opens a conversation at the newest message and jumps back with the unread badge', async () => {
+    api.listDialogs.mockResolvedValue({ items: [
+      { id: '1', title: 'First', type: 'private', unread_count: 3, archived: false },
+    ], has_more: false })
+    let finish!: (page: unknown) => void
+    api.listMessages.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = mountChats()
+    await flushPromises()
+    await wrapper.find('.chat-dialog').trigger('click')
+    await flushPromises()
+    const list = wrapper.find('.chat-messages').element as HTMLElement
+    Object.defineProperty(list, 'scrollHeight', { value: 900, configurable: true })
+    Object.defineProperty(list, 'clientHeight', { value: 300, configurable: true })
+    finish({ items: [
+      { id: 7, chat_id: '1', text: 'Old', date: '2026-10-10T00:00:00Z', outgoing: false, sender_name: 'Alice', has_media: false },
+      { id: 8, chat_id: '1', text: 'Newest', date: '2026-10-10T00:01:00Z', outgoing: false, sender_name: 'Alice', has_media: false },
+    ], has_more: false })
+    await flushPromises()
+    expect(list.scrollTop).toBe(900)
+    expect(wrapper.find('.chat-jump-latest').exists()).toBe(false)
+
+    list.scrollTop = 0
+    await wrapper.find('.chat-messages').trigger('scroll')
+    await nextTick()
+    const jump = wrapper.find('.chat-jump-latest')
+    expect(jump.exists()).toBe(true)
+    expect(jump.attributes('aria-label')).toContain('3')
+    await jump.trigger('click')
+    await nextTick()
+    expect(list.scrollTop).toBe(900)
+    expect(wrapper.find('.chat-jump-latest').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps the reading position when older messages are prepended', async () => {
+    api.listDialogs.mockResolvedValue({ items: [
+      { id: '1', title: 'First', type: 'private', unread_count: 0, archived: false },
+    ], has_more: false })
+    api.listMessages.mockResolvedValueOnce({ items: [
+      { id: 7, chat_id: '1', text: 'Old', date: '2026-10-10T00:00:00Z', outgoing: false, sender_name: 'Alice', has_media: false },
+      { id: 8, chat_id: '1', text: 'Newest', date: '2026-10-10T00:01:00Z', outgoing: false, sender_name: 'Alice', has_media: false },
+    ], has_more: true, next_before_id: 7 })
+    const wrapper = mountChats()
+    await flushPromises()
+    await wrapper.find('.chat-dialog').trigger('click')
+    await flushPromises()
+    const list = wrapper.find('.chat-messages').element as HTMLElement
+    Object.defineProperty(list, 'clientHeight', { value: 300, configurable: true })
+    Object.defineProperty(list, 'scrollHeight', {
+      get: () => 500 + wrapper.findAll('.chat-bubble').length * 200,
+      configurable: true,
+    })
+    list.scrollTop = 450
+    api.listMessages.mockResolvedValueOnce({ items: [
+      { id: 5, chat_id: '1', text: 'Older', date: '2026-10-09T23:58:00Z', outgoing: false, sender_name: 'Alice', has_media: false },
+      { id: 6, chat_id: '1', text: 'Older still', date: '2026-10-09T23:59:00Z', outgoing: false, sender_name: 'Alice', has_media: false },
+    ], has_more: false })
+    await wrapper.find('.chat-messages .panel-button').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.chat-bubble')).toHaveLength(4)
+    expect(api.listMessages).toHaveBeenLastCalledWith('alpha', '1', 7, false, expect.any(AbortSignal))
+    expect(list.scrollTop).toBe(850)
     wrapper.unmount()
   })
 
