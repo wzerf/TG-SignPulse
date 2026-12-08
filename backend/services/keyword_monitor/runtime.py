@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from copy import copy
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Union
 
 from backend.services.keyword_monitor.continue_actions import (
     continue_actions,
+    continue_target,
     describe_continue_action,
     execute_bot_link_action,
     execute_continue_actions,
@@ -73,6 +76,17 @@ LOG_THROTTLE_KEYWORD_MISS_SECONDS = 60.0
 _SEEN_STATE_FILENAME = "seen.json"
 _SEEN_PERSIST_INTERVAL = 30.0
 
+# 情感陪伴插件逐次在独立子进程内运行，连发缓存必须保留在监听进程中。
+_PARTNER_QUIET_SECONDS = 3.0
+_PARTNER_MAX_WAIT_SECONDS = 10.0
+_PARTNER_MAX_BATCH = 20
+
+
+@dataclass
+class _PartnerBatch:
+    pending: list[tuple[float, Message, Dict[str, str]]] = field(default_factory=list)
+    task: Optional[asyncio.Task] = None
+
 
 class KeywordMonitorService:
     def __init__(self) -> None:
@@ -91,6 +105,10 @@ class KeywordMonitorService:
         self._seen_window: dict[str, set[int]] = {}
         self._seen_dirty = False
         self._last_seen_persist = 0.0
+        self._partner_batches: dict[
+            tuple[str, str, int, Optional[int]], _PartnerBatch
+        ] = {}
+        self._stopping = False
 
     async def _ensure_client_ready(self, client: Any) -> None:
         if getattr(client, "is_connected", False):
@@ -867,6 +885,39 @@ class KeywordMonitorService:
         variables: Dict[str, str],
     ) -> None:
         """继续动作通道：命中后按规则顺序执行配置的后续动作。"""
+        actions = continue_actions(rule.action)
+        if (
+            len(actions) == 1
+            and int(actions[0]["action"]) == 99
+            and str(actions[0].get("plugin_name") or "").strip() == "emotional_partner"
+        ):
+            # 与插件的私聊文本过滤保持一致，避免将自身或机器人消息混入批次。
+            chat = message.chat
+            user = message.from_user
+            if (
+                not (getattr(message, "text", None) or "").strip()
+                or not user
+                or getattr(message, "outgoing", False)
+                or getattr(user, "is_self", False)
+                or getattr(user, "is_bot", False)
+                or str(chat.type).lower().split(".")[-1] != "private"
+                or str(user.id) != str(chat.id)
+                or not message.id
+                or str(continue_target(rule.action, message)[0]) != str(chat.id)
+                or self._stopping
+            ):
+                return
+            key = (account_name, rule.task_name, chat.id, rule.message_thread_id)
+            batch = self._partner_batches.setdefault(key, _PartnerBatch())
+            batch.pending.append(
+                (asyncio.get_running_loop().time(), message, variables)
+            )
+            if batch.task is None:
+                batch.task = asyncio.create_task(
+                    self._run_partner_batches(key, batch, client, rule)
+                )
+            # 不阻塞 Telegram dispatcher，否则后续连发可能无法及时进入缓存。
+            return
         await self._execute_continue_actions(
             account_name=account_name,
             client=client,
@@ -874,6 +925,53 @@ class KeywordMonitorService:
             message=message,
             variables=variables,
         )
+
+    async def _run_partner_batches(
+        self,
+        key: tuple[str, str, int, Optional[int]],
+        batch: _PartnerBatch,
+        client: Any,
+        rule: KeywordMonitorRule,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        try:
+            while batch.pending:
+                # 最后一条消息之后等待静默窗口，但持续连发也不能无限推迟回复。
+                deadline = min(
+                    batch.pending[-1][0] + _PARTNER_QUIET_SECONDS,
+                    batch.pending[0][0] + _PARTNER_MAX_WAIT_SECONDS,
+                )
+                if len(batch.pending) < _PARTNER_MAX_BATCH and deadline > loop.time():
+                    await asyncio.sleep(deadline - loop.time())
+                    continue
+
+                pending = sorted(
+                    batch.pending[:_PARTNER_MAX_BATCH], key=lambda item: item[1].id
+                )
+                del batch.pending[:_PARTNER_MAX_BATCH]
+                _, message, variables = pending[-1]
+                if len(pending) > 1:
+                    text = "\n".join(item[1].text.strip() for item in pending)
+                    # 不修改原始 Telegram 消息；沿用最后一条真实消息 ID 作为请求标识。
+                    message = copy(message)
+                    message.text = text
+                    variables = {**variables, "message": text, "text": text}
+                    self._append_rule_log(
+                        rule, f"情感陪伴：合并 {len(pending)} 条连续消息"
+                    )
+                try:
+                    await self._execute_continue_actions(
+                        account_name=key[0],
+                        client=client,
+                        rule=rule,
+                        message=message,
+                        variables=variables,
+                    )
+                except Exception:
+                    logger.warning("情感陪伴消息批次处理失败", exc_info=True)
+                # AI 回复期间收到的新消息留在 pending，当前轮发送完后再处理，避免并发乱序。
+        finally:
+            self._partner_batches.pop(key, None)
 
     def _prune_inactive_rule_state(self, rules: List[Any]) -> None:
         """按当前规则键集合裁剪内存日志/状态：删除的账号/任务不滞留。
@@ -1145,6 +1243,13 @@ class KeywordMonitorService:
             self._active_key = key if started_accounts == set(accounts) else ""
 
     async def stop(self) -> None:
+        self._stopping = True
+        tasks = [batch.task for batch in self._partner_batches.values() if batch.task]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._partner_batches.clear()
         for rule in self._rules:
             self._append_rule_log(
                 rule,
@@ -1169,6 +1274,7 @@ class KeywordMonitorService:
         self._bot_cmd_last_sent.clear()
         # 停机前落盘已处理水位，供下次启动去重
         self._maybe_persist_seen_state(force=True)
+        self._stopping = False
 
 
 _keyword_monitor_service: Optional[KeywordMonitorService] = None

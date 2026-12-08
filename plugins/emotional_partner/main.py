@@ -1,10 +1,17 @@
 """将指定 Telegram 私聊消息交给情感陪伴后端处理。"""
 
+from asyncio import sleep
 from urllib.parse import urlsplit
 
 import httpx
 
 from tg_signer.core.plugins import PluginContext, PluginRegistry
+
+# 沿用情感陪伴后端 Telegram Bot 的逐条发送节奏。
+_TYPING_SECONDS_PER_CHAR = 0.08
+_MIN_REPLY_DELAY_SECONDS = 0.45
+_MAX_REPLY_DELAY_SECONDS = 8.0
+_MIN_INTER_REPLY_GAP_SECONDS = 0.65
 
 PERMISSIONS = ["message_read", "message_write", "network"]
 PARAMS_SCHEMA = [
@@ -111,11 +118,23 @@ async def emotional_partner_handler(ctx: PluginContext) -> bool:
             if not replies:
                 ctx.log("TG 后端本轮无需回复（主动沉默、黑名单或重复消息）。")
                 return True
+        sent = False
         for reply in replies:
             for offset in range(0, len(reply), 2000):
-                await ctx.send_message(
-                    reply[offset : offset + 2000], parse_mode="disabled"
+                chunk = reply[offset : offset + 2000]
+                delay = min(
+                    _MAX_REPLY_DELAY_SECONDS,
+                    max(
+                        len(chunk) * _TYPING_SECONDS_PER_CHAR,
+                        _MIN_INTER_REPLY_GAP_SECONDS
+                        if sent
+                        else _MIN_REPLY_DELAY_SECONDS,
+                    ),
                 )
+                # HTTP 返回的是完整回复列表，必须在实际发送每个气泡前等待。
+                await sleep(delay)
+                await ctx.send_message(chunk, parse_mode="disabled")
+                sent = True
         return True
     except (httpx.HTTPError, ValueError, KeyError, TypeError):
         ctx.log("TG 后端连接失败或回复格式无效。", level="ERROR")

@@ -60,7 +60,11 @@ async def test_forwards_private_message_and_sends_reply():
         return_value=http_response({"data": {"replies": [" 你好 ", ""]}})
     )
 
-    with patch("httpx.AsyncClient") as factory:
+    delay = AsyncMock()
+    with (
+        patch("httpx.AsyncClient") as factory,
+        patch.dict(handler.__globals__, sleep=delay),
+    ):
         factory.return_value.__aenter__.return_value = client
         assert await handler(ctx) is True
 
@@ -72,6 +76,7 @@ async def test_forwards_private_message_and_sends_reply():
         "text": "在吗",
     }
     ctx.send_message.assert_awaited_once_with("你好", parse_mode="disabled")
+    delay.assert_awaited_once_with(0.45)
 
 
 @pytest.mark.asyncio
@@ -83,7 +88,11 @@ async def test_splits_long_reply_and_ignores_non_private_chat():
         return_value=http_response({"data": {"replies": ["a" * 4500]}})
     )
 
-    with patch("httpx.AsyncClient") as factory:
+    delay = AsyncMock()
+    with (
+        patch("httpx.AsyncClient") as factory,
+        patch.dict(handler.__globals__, sleep=delay),
+    ):
         factory.return_value.__aenter__.return_value = client
         assert await handler(ctx) is True
 
@@ -92,10 +101,44 @@ async def test_splits_long_reply_and_ignores_non_private_chat():
         2000,
         500,
     ]
+    assert [call.args[0] for call in delay.await_args_list] == [8.0, 8.0, 8.0]
 
     group_ctx = build_ctx(chat_type="supergroup", chat_id=-100)
     assert await handler(group_ctx) is False
     assert group_ctx.send_message.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_delays_each_bubble_before_sending():
+    handler = load_handler()
+    ctx = build_ctx()
+    client = MagicMock()
+    replies = ["嗯", "好", "明天见" * 10]
+    client.post = AsyncMock(return_value=http_response({"data": {"replies": replies}}))
+    events = []
+
+    async def wait(seconds):
+        events.append(("wait", seconds))
+
+    async def send(text, **kwargs):
+        events.append(("send", text))
+
+    ctx.send_message.side_effect = send
+    with (
+        patch("httpx.AsyncClient") as factory,
+        patch.dict(handler.__globals__, sleep=wait),
+    ):
+        factory.return_value.__aenter__.return_value = client
+        assert await handler(ctx) is True
+
+    assert events == [
+        ("wait", 0.45),
+        ("send", replies[0]),
+        ("wait", 0.65),
+        ("send", replies[1]),
+        ("wait", pytest.approx(2.4)),
+        ("send", replies[2]),
+    ]
 
 
 @pytest.mark.asyncio
@@ -142,10 +185,15 @@ async def test_empty_success_is_intentional_silence():
     ctx = build_ctx()
     client = MagicMock()
     client.post = AsyncMock(return_value=http_response({"data": {"replies": []}}))
-    with patch("httpx.AsyncClient") as factory:
+    delay = AsyncMock()
+    with (
+        patch("httpx.AsyncClient") as factory,
+        patch.dict(handler.__globals__, sleep=delay),
+    ):
         factory.return_value.__aenter__.return_value = client
         assert await handler(ctx) is True
     ctx.send_message.assert_not_awaited()
+    delay.assert_not_awaited()
 
 
 @pytest.mark.asyncio
