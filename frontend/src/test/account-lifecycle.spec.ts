@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import AccountImpactModal from '../components/accounts/AccountImpactModal.vue'
-import { previewAccountChange, applyAccountChange, type AccountChangePlan } from '../lib/api/accounts'
+import { applyReviewedAccountChange, previewAccountChange, applyAccountChange, type AccountChangePlan } from '../lib/api/accounts'
 import { request } from '../lib/api/core'
 
 vi.mock('../lib/api/core', () => ({
@@ -48,5 +48,41 @@ describe('account lifecycle impact', () => {
     expect(request).toHaveBeenLastCalledWith('/accounts/alice/lifecycle/apply', {
       method: 'POST', body: JSON.stringify({ plan }),
     }, 'token')
+  })
+
+  it('retries once with the refreshed revision when impact is unchanged', async () => {
+    vi.mocked(request).mockReset()
+    vi.mocked(request)
+      .mockRejectedValueOnce(new Error('ACCOUNT_PLAN_STALE: refresh the impact preview'))
+      .mockResolvedValueOnce({ ...plan, revision: 'r2' })
+      .mockResolvedValueOnce({ success: true, account_name: 'alice', history_policy: 'retain' })
+
+    const outcome = await applyReviewedAccountChange('token', plan)
+
+    expect(outcome.status).toBe('applied')
+    expect(request).toHaveBeenCalledTimes(3)
+    expect(request).toHaveBeenLastCalledWith('/accounts/alice/lifecycle/apply', {
+      method: 'POST', body: JSON.stringify({ plan: { ...plan, revision: 'r2' } }),
+    }, 'token')
+  })
+
+  it('returns the refreshed plan for review when the impact changed', async () => {
+    const fresh = { ...plan, affected_tasks: [], revision: 'r2' }
+    vi.mocked(request).mockReset()
+    vi.mocked(request)
+      .mockRejectedValueOnce(new Error('ACCOUNT_PLAN_STALE: refresh the impact preview'))
+      .mockResolvedValueOnce(fresh)
+
+    const outcome = await applyReviewedAccountChange('token', plan)
+
+    expect(outcome).toEqual({ status: 'review', plan: fresh })
+    expect(request).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not swallow unrelated apply failures', async () => {
+    vi.mocked(request).mockReset()
+    vi.mocked(request).mockRejectedValueOnce(new Error('ACCOUNT_BUSY'))
+
+    await expect(applyReviewedAccountChange('token', plan)).rejects.toThrow('ACCOUNT_BUSY')
   })
 })

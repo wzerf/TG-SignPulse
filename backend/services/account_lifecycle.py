@@ -30,6 +30,28 @@ _SESSION_SUFFIXES = (
     ".session-wal",
     ".session_string",
 )
+# SQLite 会话库和头像缓存会在预览与确认之间被登录客户端、WAL checkpoint
+# 或账号页头像请求改写，但不会改变用户已经核对过的任务/调度/监听/历史。
+# 把它们算进 revision 会让确认稳定地返回 ACCOUNT_PLAN_STALE。
+_VOLATILE_REVISION_SUFFIXES = frozenset(
+    {
+        ".session",
+        ".session-journal",
+        ".session-shm",
+        ".session-wal",
+    }
+)
+_PROFILE_VOLATILE_KEYS = frozenset(
+    {
+        "updated_at",
+        "status",
+        "status_message",
+        "status_code",
+        "status_checked_at",
+        "needs_relogin",
+        "invalid_notified_at",
+    }
+)
 
 
 @dataclass
@@ -119,6 +141,26 @@ def _inventory(telegram, tasks, name):
     return configs, history, [p for p in files if p.exists()]
 
 
+def _is_volatile_revision_path(path: Path) -> bool:
+    if path.suffix.lower() in _VOLATILE_REVISION_SUFFIXES:
+        return True
+    if path.parent.name == "avatars":
+        return True
+    return path.name.lower().endswith(".no_avatar")
+
+
+def _profile_for_revision(profile: Any) -> Any:
+    """状态检测时间戳不应让一份已审阅的变更计划过期。"""
+    if not isinstance(profile, dict):
+        return None
+    stable = {
+        key: value
+        for key, value in profile.items()
+        if key not in _PROFILE_VOLATILE_KEYS
+    }
+    return stable or None
+
+
 def _history_destination(path: Path, new_name: str) -> Path:
     from backend.services.sign_task_history_store import SignTaskHistoryStore
 
@@ -195,13 +237,16 @@ async def build_account_change_plan(
     hashes = [
         (str(p), hashlib.sha256(p.read_bytes()).hexdigest())
         for p in sorted(set(files + history + [p for p, _, _ in configs]))
+        if not _is_volatile_revision_path(p)
     ]
     hashes.append(
         (
             "profile",
             hashlib.sha256(
                 json.dumps(
-                    tg_session._load_account_store()["accounts"].get(name),
+                    _profile_for_revision(
+                        tg_session._load_account_store()["accounts"].get(name)
+                    ),
                     sort_keys=True,
                 ).encode()
             ).hexdigest(),
@@ -260,6 +305,54 @@ async def _sync_runtime(monitor):
 
     await sync_jobs()
     await monitor.restart_from_tasks()
+
+
+def _staging_stem(staging_base: Any) -> str:
+    stem = Path(str(staging_base)).name
+    if stem.endswith(".session"):
+        stem = stem[: -len(".session")]
+    return stem
+
+
+async def _detach_login_staging(account_name: str) -> None:
+    """断开占用该暂存 session 的登录客户端，但把文件删除留在事务里。
+
+    手机号登录会一直握着 ``.login_*`` SQLite。不先断开的话，Windows 上删不掉这个文件。
+    """
+    from backend.services.telegram.sessions import (
+        _login_sessions,
+        _qr_login_sessions,
+    )
+
+    for store in (_login_sessions, _qr_login_sessions):
+        for key, value in list(store.items()):
+            if not isinstance(value, dict) or value.get("_persisted"):
+                continue
+            base = value.get("staging_base")
+            if base is None or _staging_stem(base) != account_name:
+                continue
+            store.pop(key, None)
+            client = value.get("client")
+            if client is not None:
+                try:
+                    if getattr(client, "is_initialized", False):
+                        await client.stop()
+                    elif getattr(client, "is_connected", False):
+                        await client.disconnect()
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Failed to close login staging client for %s",
+                        account_name,
+                        exc_info=True,
+                    )
+            lease = value.get("lock_lease")
+            if lease is not None:
+                lease.release()
+                continue
+            lock = value.get("lock")
+            if lock and lock.locked():
+                with contextlib.suppress(RuntimeError):
+                    lock.release()
 
 
 async def apply_account_change_plan(
@@ -324,6 +417,7 @@ async def apply_account_change_plan(
                         scheduler.remove_job(job_id)
             await monitor.stop()
             await close_client_by_name(plan.old_name, workdir=telegram.session_dir)
+            await _detach_login_staging(plan.old_name)
             _assert_idle(tasks, plan.old_name)
             # Closing a WAL-backed Telegram session can remove -wal/-shm
             # sidecars. Re-inventory after closing the client before moving or

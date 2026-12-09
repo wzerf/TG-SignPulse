@@ -13,7 +13,12 @@ import { useAccountBatchCheck } from '../composables/useAccountBatchCheck'
 import type { AccountUiItem } from '../lib/types'
 import { notifyApiError } from '../lib/notify'
 import AccountImpactModal from '../components/accounts/AccountImpactModal.vue'
-import { previewAccountChange, applyAccountChange, type AccountChangePlan } from '../lib/api/accounts'
+import {
+  ACCOUNT_PLAN_STALE_REVIEW_MESSAGE,
+  applyReviewedAccountChange,
+  previewAccountChange,
+  type AccountChangePlan,
+} from '../lib/api/accounts'
 import AddAccountModal from '../components/accounts/AddAccountModal.vue'
 import EditAccountModal from '../components/accounts/EditAccountModal.vue'
 import DeviceManagerModal from '../components/accounts/DeviceManagerModal.vue'
@@ -166,7 +171,12 @@ const applyDelete = async () => {
   if (!changePlan.value) return
   changeLoading.value = true
   try {
-    await applyAccountChange(getAuthToken(), changePlan.value)
+    const outcome = await applyReviewedAccountChange(getAuthToken(), changePlan.value)
+    if (outcome.status === 'review') {
+      changePlan.value = outcome.plan
+      changeError.value = ACCOUNT_PLAN_STALE_REVIEW_MESSAGE
+      return
+    }
     changePlan.value = null
     toast.success(t('accounts.deleteSuccess'))
     await loadAccounts()

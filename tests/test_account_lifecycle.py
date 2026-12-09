@@ -14,6 +14,7 @@ from backend.utils.tg_session import (
     _account_store_cache,
     get_account_profile,
     set_account_profile,
+    set_account_status,
 )
 
 
@@ -96,6 +97,89 @@ async def test_stale_and_tampered_plan_rejected(resources):
     with pytest.raises(ValueError, match="STALE"):
         await lifecycle.apply_account_change_plan(plan)
     assert (root / "sessions/alice.session").exists()
+
+
+@pytest.mark.asyncio
+async def test_volatile_session_and_status_do_not_stale_plan(resources):
+    """登录客户端写 WAL、状态检测刷新时间戳，不应让已审阅的计划过期。"""
+    root, _, _ = resources
+    plan = await lifecycle.build_account_change_plan("alice", "delete")
+
+    (root / "sessions/alice.session").write_bytes(b"sqlite checkpointed")
+    (root / "sessions/alice.session-wal").write_bytes(b"wal")
+    avatars = root / ".signer/avatars"
+    avatars.mkdir(parents=True)
+    (avatars / "alice.jpg").write_bytes(b"jpg")
+    set_account_status("alice", status="invalid", needs_relogin=True)
+
+    result = await lifecycle.apply_account_change_plan(plan)
+
+    assert result["success"]
+    assert not (root / "sessions/alice.session").exists()
+    assert not (root / "sessions/alice.session-wal").exists()
+
+
+@pytest.mark.asyncio
+async def test_status_only_profile_does_not_stale_plan(resources):
+    """没有 profile 的账号被状态检测建出空壳记录时，也不算计划过期。"""
+    root, _, _ = resources
+    (root / "sessions/bob.session").write_bytes(b"fake")
+    plan = await lifecycle.build_account_change_plan("bob", "delete")
+    set_account_status("bob", status="connected")
+
+    result = await lifecycle.apply_account_change_plan(plan)
+
+    assert result["success"]
+    assert not (root / "sessions/bob.session").exists()
+
+
+@pytest.mark.asyncio
+async def test_profile_remark_change_stales_plan(resources):
+    _, _, _ = resources
+    plan = await lifecycle.build_account_change_plan("alice", "delete")
+    set_account_profile("alice", remark="other")
+    with pytest.raises(ValueError, match="STALE"):
+        await lifecycle.apply_account_change_plan(plan)
+
+
+@pytest.mark.asyncio
+async def test_delete_login_staging_releases_open_client(resources):
+    """删除登录暂存库前要先断开客户端，否则 Windows 文件锁会让删除失败。"""
+    root, _, _ = resources
+    staging = root / "sessions/.login_lala_bebb27f39de2.session"
+    staging.write_bytes(b"sqlite")
+    (root / "sessions/.login_lala_bebb27f39de2.session-wal").write_bytes(b"wal")
+
+    class Client:
+        is_initialized = False
+        is_connected = True
+
+        def __init__(self):
+            self.disconnected = False
+
+        async def disconnect(self):
+            self.disconnected = True
+
+    client = Client()
+    from backend.services.telegram.sessions import _login_sessions
+
+    _login_sessions["lala_+8613800000000"] = {
+        "account_name": "lala",
+        "staging_base": root / "sessions/.login_lala_bebb27f39de2",
+        "client": client,
+    }
+    try:
+        staging_name = ".login_lala_bebb27f39de2"
+        plan = await lifecycle.build_account_change_plan(staging_name, "delete")
+        staging.write_bytes(b"sqlite again")
+        result = await lifecycle.apply_account_change_plan(plan)
+    finally:
+        _login_sessions.clear()
+
+    assert result["success"]
+    assert client.disconnected is True
+    assert plan.old_name == staging_name
+    assert not staging.exists()
 
 
 @pytest.mark.asyncio

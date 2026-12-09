@@ -24,6 +24,7 @@ from backend.utils.names import natural_sort_key, validate_storage_name
 from backend.utils.proxy import build_proxy_dict
 from backend.utils.storage import move_storage_path
 from backend.utils.tg_session import (
+    cleanup_staging_session,
     clear_account_credentials_relogin,
     delete_account_session_string,
     delete_session_string_file,
@@ -32,6 +33,7 @@ from backend.utils.tg_session import (
     get_account_session_string,
     get_account_status,
     get_session_mode,
+    is_login_staging_name,
     is_string_session_mode,
     list_account_names,
     load_account_session_string,
@@ -57,6 +59,39 @@ def _session_file_info(session_file) -> tuple[bool, int]:
         return True, p.stat().st_size
     except (OSError, ValueError, TypeError):
         return False, 0
+
+
+def _iter_session_files(session_dir: Path) -> list[Path]:
+    """文件模式下的 session 文件，显式包含点开头的登录暂存库。
+
+    ``*.session`` 在 Windows 上会匹配 ``.login_*``，在 POSIX 上不会；
+    两种平台都显式补扫，并去重保持顺序稳定。
+    """
+    found: dict[Path, None] = {}
+    for pattern in ("*.session", ".login_*.session", ".qr_*.session"):
+        for path in session_dir.glob(pattern):
+            found[path] = None
+    return list(found)
+
+
+def _staging_stem(staging_base) -> str:
+    stem = Path(str(staging_base)).name
+    if stem.endswith(".session"):
+        stem = stem[: -len(".session")]
+    return stem
+
+
+def _active_login_staging_names() -> set[str]:
+    names: set[str] = set()
+    for data in _login_sessions.values():
+        base = data.get("staging_base") if isinstance(data, dict) else None
+        if base is not None and not data.get("_persisted"):
+            names.add(_staging_stem(base))
+    for data in _qr_login_sessions.values():
+        base = data.get("staging_base") if isinstance(data, dict) else None
+        if base is not None and not data.get("_persisted"):
+            names.add(_staging_stem(base))
+    return names
 
 
 # 与设备画像池约定的画像字段，注入 Pyrogram Client 时逐项透传
@@ -275,11 +310,15 @@ class TelegramAccountsMixin:
 
         # 扫描 session 目录
         try:
+            active_staging = _active_login_staging_names()
             if is_string_session_mode():
                 seen = set()
                 for session_file in self.session_dir.glob("*.session_string"):
                     account_name = session_file.stem
                     if not account_name:
+                        continue
+                    # 登录暂存库不是账号；字符串模式只跳过，不删文件
+                    if is_login_staging_name(account_name):
                         continue
                     seen.add(account_name)
                     if account_name in pending_accounts:
@@ -303,6 +342,8 @@ class TelegramAccountsMixin:
                 for account_name in list_account_names():
                     if account_name in seen:
                         continue
+                    if is_login_staging_name(account_name):
+                        continue
                     if account_name in pending_accounts:
                         continue
                     session_file = self.session_dir / f"{account_name}.session_string"
@@ -321,9 +362,15 @@ class TelegramAccountsMixin:
                         }
                     )
             else:
-                for session_file in self.session_dir.glob("*.session"):
+                for session_file in _iter_session_files(self.session_dir):
                     account_name = session_file.stem  # 文件名（不含扩展名）
                     if not account_name:
+                        continue
+                    if is_login_staging_name(account_name):
+                        # 进行中的登录由登录流程自己管理；残留的暂存库直接清理，
+                        # 否则会被当成一个删不掉的「账号」长期留在列表里。
+                        if account_name not in active_staging:
+                            cleanup_staging_session(session_file)
                         continue
                     profile = get_account_profile(account_name)
 

@@ -124,3 +124,28 @@ async def test_delete_account_returns_false_when_nothing_to_delete(service):
     """无任何痕迹时返回 False，供路由映射 404 ACCOUNT_NOT_FOUND。"""
     with _patch_close_client():
         assert await service.delete_account("never_existed") is False
+
+
+def test_list_accounts_hides_login_staging_and_cleans_orphans(service):
+    """登录暂存库不能被当成账号；无主暂存库在列表时顺手清掉。"""
+    sdir = service.session_dir
+    (sdir / "other.session").write_bytes(b"sqlite")
+    orphan = sdir / ".login_ghost_0123456789ab.session"
+    orphan.write_bytes(b"sqlite")
+    (sdir / ".login_ghost_0123456789ab.session-wal").write_bytes(b"wal")
+    active = sdir / ".login_lala_bebb27f39de2.session"
+    active.write_bytes(b"sqlite")
+    _login_sessions["lala_+8613800000000"] = {
+        "account_name": "lala",
+        "status": "waiting",
+        "staging_base": active,
+    }
+    try:
+        names = [item["name"] for item in service.list_accounts(force_refresh=True)]
+    finally:
+        _login_sessions.clear()
+
+    assert names == ["other"]
+    assert not orphan.exists()
+    assert not (sdir / ".login_ghost_0123456789ab.session-wal").exists()
+    assert active.exists()

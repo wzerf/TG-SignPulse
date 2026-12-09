@@ -3,7 +3,12 @@ import { computed, ref, watch } from 'vue'
 import Modal from '../Modal.vue'
 import AccountImpactModal from './AccountImpactModal.vue'
 import AccountApiCredentials from './AccountApiCredentials.vue'
-import { previewAccountChange, applyAccountChange, type AccountChangePlan } from '../../lib/api/accounts'
+import {
+  ACCOUNT_PLAN_STALE_REVIEW_MESSAGE,
+  applyReviewedAccountChange,
+  previewAccountChange,
+  type AccountChangePlan,
+} from '../../lib/api/accounts'
 import { updateAccount } from '../../lib/api'
 import { canKeepExistingHash, validateAccountApiCredentials } from '../../lib/api-credentials'
 import { getAuthToken } from '../../lib/api/core'
@@ -102,7 +107,13 @@ const handleSave = async (confirmed = false) => {
         return
       }
       if (!renamePlan.value) return
-      accountName = (await applyAccountChange(token, renamePlan.value)).account_name
+      const outcome = await applyReviewedAccountChange(token, renamePlan.value)
+      if (outcome.status === 'review') {
+        renamePlan.value = outcome.plan
+        error.value = ACCOUNT_PLAN_STALE_REVIEW_MESSAGE
+        return
+      }
+      accountName = outcome.result.account_name
       renamePlan.value = null
       emit('success')
     }

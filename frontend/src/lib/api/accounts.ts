@@ -533,3 +533,43 @@ export const applyAccountChange = (token: string, plan: AccountChangePlan) =>
     { method: 'POST', body: JSON.stringify({ plan }) },
     token,
   );
+
+/**
+ * 计划过期时自动重新预览一次：影响没变就直接用新 revision 重提，
+ * 影响变了则交还给用户重新确认，避免弹窗只剩「确认」却永远失败。
+ */
+const isPlanStale = (e: unknown) =>
+  (e instanceof Error ? e.message : String(e)).includes('ACCOUNT_PLAN_STALE');
+
+const impactKey = (plan: AccountChangePlan) =>
+  JSON.stringify({ ...plan, revision: '' });
+
+export type ApplyAccountChangeOutcome =
+  | { status: 'applied'; result: { success: boolean; account_name: string; history_policy: string } }
+  | { status: 'review'; plan: AccountChangePlan };
+
+export const applyReviewedAccountChange = async (
+  token: string,
+  plan: AccountChangePlan,
+): Promise<ApplyAccountChangeOutcome> => {
+  try {
+    return { status: 'applied', result: await applyAccountChange(token, plan) };
+  } catch (e) {
+    if (!isPlanStale(e)) throw e;
+  }
+  const fresh = await previewAccountChange(
+    token,
+    plan.old_name,
+    plan.operation,
+    plan.new_name ?? undefined,
+    plan.history_policy,
+  );
+  if (impactKey(fresh) !== impactKey(plan)) {
+    return { status: 'review', plan: fresh };
+  }
+  return { status: 'applied', result: await applyAccountChange(token, fresh) };
+};
+
+export const ACCOUNT_PLAN_STALE_REVIEW_MESSAGE =
+  'Impact changed while you were reviewing. Check the refreshed preview and confirm again. ' +
+  '计划在确认前发生变化，请核对刷新后的影响预览并再次确认。';

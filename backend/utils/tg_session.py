@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -579,6 +580,17 @@ def replace_session_file(
             stale.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+# 手机号 / 扫码登录的暂存库文件名：.login_{账号}_{12位hex}、.qr_{账号}_{12位token}
+# 只匹配这种后缀，避免把用户自行命名的 .login_* 账号当成暂存文件删掉。
+_LOGIN_STAGING_NAME = re.compile(r"^\.login_.+_[0-9a-f]{12}$")
+_QR_STAGING_NAME = re.compile(r"^\.qr_.+_[A-Za-z0-9_]{12}$")
+
+
+def is_login_staging_name(name: str) -> bool:
+    """登录暂存 session 的文件名（不含扩展名），不是正式账号。"""
+    return bool(_LOGIN_STAGING_NAME.match(name) or _QR_STAGING_NAME.match(name))
 
 
 def cleanup_staging_session(staging_base: Path) -> None:
