@@ -314,3 +314,190 @@ async def test_upload_limit_closes_file_without_sending(monkeypatch):
     file.read.assert_awaited_once_with(5)
     file.close.assert_awaited_once()
     send.assert_not_awaited()
+
+
+def test_message_data_and_dialog_data_include_ai_classification_fields():
+    me = SimpleNamespace(id=42, username="luna_ops")
+    entities = [
+        SimpleNamespace(
+            type=SimpleNamespace(value="mention"),
+            offset=0,
+            length=9,
+            user=None,
+        ),
+        SimpleNamespace(
+            type=SimpleNamespace(value="text_mention"),
+            offset=11,
+            length=5,
+            user=SimpleNamespace(id=42, username="luna_ops"),
+        ),
+    ]
+    message = SimpleNamespace(
+        id=777,
+        chat=SimpleNamespace(
+            id=-100123,
+            type=SimpleNamespace(value="supergroup"),
+            title="东南亚美妆群",
+            members_count=356,
+        ),
+        from_user=SimpleNamespace(
+            id=100200300,
+            username="lan_nguyen",
+            first_name="阮氏",
+            last_name="兰",
+            is_bot=False,
+        ),
+        sender_chat=None,
+        text="@luna_ops 你好 MOQ 300 https://example.com",
+        caption=None,
+        date=None,
+        edit_date=None,
+        outgoing=False,
+        media=None,
+        entities=entities,
+        reply_to_message_id=776,
+        service=None,
+        forward_from=None,
+        forward_from_chat=None,
+        forward_sender_name=None,
+        forward_origin=None,
+        _client=SimpleNamespace(me=me),
+    )
+    data = service.message_data(message)
+    assert data["sender_id"] == "100200300"
+    assert data["sender_username"] == "lan_nguyen"
+    assert data["sender_is_bot"] is False
+    assert data["chat_type"] == "supergroup"
+    assert data["chat_title"] == "东南亚美妆群"
+    assert data["chat_member_count"] == 356
+    assert data["mentions_self"] is True
+    assert data["mentions_usernames"] == ["luna_ops"]
+    assert data["has_link"] is True
+    assert data["is_service"] is False
+    assert data["is_forward"] is False
+
+    dialog = SimpleNamespace(
+        chat=SimpleNamespace(
+            id=-100123,
+            title="东南亚美妆群",
+            username="sea_beauty",
+            type=SimpleNamespace(value="supergroup"),
+            members_count=356,
+            is_forum=False,
+            photo=None,
+            first_name=None,
+            last_name=None,
+        ),
+        unread_messages_count=3,
+        top_message=None,
+    )
+    dialog_info = service.dialog_data(dialog, False)
+    assert dialog_info["type"] == "supergroup"
+    assert dialog_info["member_count"] == 356
+    assert dialog_info["is_forum"] is False
+
+
+@pytest.mark.asyncio
+async def test_after_id_incremental_pagination_covers_250_messages_without_gaps(
+    monkeypatch,
+):
+    from pyrogram.methods.messages import get_chat_history as history_module
+
+    all_messages = []
+    for item in _fake_messages(250):
+        item.id = item.id + 1000
+        all_messages.append(item)
+
+    async def get_chunk(client, chat_id, offset_id=0, limit=100):
+        pool = [item for item in all_messages if offset_id == 0 or item.id < offset_id]
+        pool.sort(key=lambda item: item.id, reverse=True)
+        return pool[:limit]
+
+    @asynccontextmanager
+    async def account_client(account):
+        yield SimpleNamespace(in_memory=False)
+
+    monkeypatch.setattr(history_module, "get_chunk", get_chunk)
+    monkeypatch.setattr(service, "account_client", account_client)
+    monkeypatch.setattr(service, "checked_account", lambda account: (None, account))
+    monkeypatch.setattr(service, "_require_valid_session", lambda account: None)
+    monkeypatch.setattr(service, "get_account_storage_id", lambda account: "after-id")
+    service._message_pages.clear()
+
+    collected: list[int] = []
+    after_id = 1000
+    for _ in range(5):
+        page = await service.messages("alpha", "123", 0, 100, after_id=after_id)
+        collected.extend(item["id"] for item in page["items"])
+        if not page["has_more"]:
+            break
+        after_id = page["next_after_id"]
+    assert len(collected) == 250
+    assert sorted(collected) == list(range(1001, 1251))
+    assert len(set(collected)) == 250
+
+
+@pytest.mark.asyncio
+async def test_send_message_idempotency_key_reuses_previous_result(monkeypatch):
+    sent = SimpleNamespace(
+        id=991,
+        chat=SimpleNamespace(id=123),
+        from_user=None,
+        sender_chat=None,
+        text="hello",
+        caption=None,
+        date=None,
+        outgoing=True,
+        media=None,
+        reply_to_message_id=None,
+        service=None,
+    )
+
+    class Client:
+        send_message = AsyncMock(return_value=sent)
+
+    @asynccontextmanager
+    async def account_client(account):
+        yield Client()
+
+    monkeypatch.setattr(service, "account_client", account_client)
+    service._send_idempotency.clear()
+
+    first = await service.send_message(
+        "alpha", "123", "hello", idempotency_key="idem-1"
+    )
+    second = await service.send_message(
+        "alpha", "123", "hello", idempotency_key="idem-1"
+    )
+    third = await service.send_message(
+        "alpha", "123", "hello", idempotency_key="idem-2"
+    )
+    assert first == second == third
+    assert Client.send_message.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_floodwait_returns_structured_retry_after(monkeypatch):
+    from pyrogram.errors import FloodWait
+
+    class FloodClient:
+        async def __aenter__(self):
+            raise FloodWait(7)
+
+        async def __aexit__(self, *_args):
+            pass
+
+    service_stub = SimpleNamespace(
+        verify_account_proxy=AsyncMock(),
+        _build_account_client=lambda account, no_updates: (FloodClient(), None),
+    )
+    monkeypatch.setattr(service, "get_account_status", lambda account: {})
+    monkeypatch.setattr(service, "get_account_lock", lambda account: AsyncMock())
+    monkeypatch.setattr(service, "get_global_semaphore", lambda: AsyncMock())
+    with pytest.raises(HTTPException) as exc:
+        async with service._client_for_account(service_stub, "alpha"):
+            pass
+    assert exc.value.status_code == 429
+    assert exc.value.headers["Retry-After"] == "7"
+    assert exc.value.detail["code"] == "FLOOD_WAIT"
+    assert exc.value.detail["retry_after"] == 7

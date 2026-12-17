@@ -926,14 +926,48 @@ class KeywordMonitorService:
             has_text = bool((getattr(message, "text", None) or "").strip())
             # 纯图片没有 text，但同样应当进入 AI；有说明文字的图片沿用 caption。
             has_photo = bool(getattr(message, "photo", None))
+            chat_type = str(getattr(chat, "type", "")).lower().split(".")[-1]
+            is_private = chat_type == "private"
+            actions = rule.action.get("continue_actions") or []
+            params = (actions[0].get("params") or {}) if actions else {}
+            scope_terms = (
+                str(params.get("chatScope") or "private")
+                .lower()
+                .replace(" ", "")
+                .replace("+", ",")
+                .split(",")
+            )
+            group_scope = any(
+                term in {"group", "groups", "all"} for term in scope_terms if term
+            )
+            whitelist = {
+                item.strip().lstrip("@").lower()
+                for item in str(params.get("groupWhitelist") or "")
+                .replace("\n", ",")
+                .replace(";", ",")
+                .split(",")
+                if item.strip()
+            }
+            in_group = chat_type in {"group", "supergroup", "forum"}
+            group_candidate = (
+                in_group
+                and group_scope
+                and bool(
+                    whitelist
+                    & {
+                        str(getattr(chat, "id", "")).lower(),
+                        str(getattr(chat, "username", "") or "").lstrip("@").lower(),
+                    }
+                )
+            )
             if (
                 (not has_text and not has_photo)
                 or not user
                 or getattr(message, "outgoing", False)
                 or getattr(user, "is_self", False)
                 or getattr(user, "is_bot", False)
-                or str(chat.type).lower().split(".")[-1] != "private"
-                or str(user.id) != str(chat.id)
+                or not (is_private or group_candidate)
+                or (is_private and str(user.id) != str(chat.id))
                 or not message.id
                 or str(continue_target(rule.action, message)[0]) != str(chat.id)
                 or self._stopping
@@ -1010,6 +1044,10 @@ class KeywordMonitorService:
                     # 不修改原始 Telegram 消息；沿用真实消息 ID 作为请求标识。
                     message = copy(media_message or last_message)
                     message.text = text
+                    try:
+                        message._partner_message_ids = [item[1].id for item in pending]
+                    except Exception:
+                        pass
                     variables = {
                         **variables,
                         "message": text,

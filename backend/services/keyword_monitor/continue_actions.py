@@ -186,6 +186,12 @@ def continue_actions(action: Dict[str, Any]) -> list[Dict[str, Any]]:
         return []
 
     supported = {1, 2, 3, 4, 5, 6, 7, 9, 99}
+    managed_by_emotional = str(action.get("managed_by") or "").strip().lower() in {
+        "emotional",
+        "tg-center",
+        "tg_center",
+    } or bool(action.get("disable_ai_actions"))
+    ai_action_ids = {4, 5, 6, 7}
     result: list[Dict[str, Any]] = []
     for item in actions:
         if not isinstance(item, dict):
@@ -194,8 +200,12 @@ def continue_actions(action: Dict[str, Any]) -> list[Dict[str, Any]]:
             action_id = int(item.get("action"))
         except (TypeError, ValueError):
             continue
-        if action_id in supported:
-            result.append(dict(item))
+        if action_id not in supported:
+            continue
+        # 同一会话由 Emotional TG 中心管理时，执行侧关键词监听禁用内置 AI 动作，避免双 AI 路径。
+        if managed_by_emotional and action_id in ai_action_ids:
+            continue
+        result.append(dict(item))
     return result
 
 

@@ -72,11 +72,15 @@ async def test_forwards_private_message_and_sends_reply():
 
     url = client.post.await_args.args[0]
     assert url == "https://ai.example.com/api/v1/tg-bridge/messages"
-    assert client.post.await_args.kwargs["json"] == {
-        "chatId": "1001",
-        "messageId": "10",
-        "text": "在吗",
-    }
+    payload = client.post.await_args.kwargs["json"]
+    assert payload["protocolVersion"] == 2
+    assert payload["chatId"] == "1001"
+    assert payload["messageId"] == "10"
+    assert payload["messageIds"] == ["10"]
+    assert payload["text"] == "在吗"
+    assert payload["idempotencyKey"].startswith("sha256:")
+    headers = client.post.await_args.kwargs["headers"]
+    assert headers["X-Idempotency-Key"] == payload["idempotencyKey"]
     ctx.send_message.assert_awaited_once_with("你好", parse_mode="disabled")
     delay.assert_awaited_once_with(0.45)
 
@@ -392,3 +396,157 @@ async def test_real_worker_bridge_forwards_large_photo_bytes():
     assert base64.b64decode(captured["image"]["base64"]) == image_bytes
     assert captured["image"]["width"] == 1280
     app.download_media.assert_awaited_once_with("photo-file-id", in_memory=True)
+
+
+@pytest.mark.asyncio
+async def test_group_scope_requires_whitelist_and_sends_sender_metadata():
+    handler = load_handler()
+    message = ProxyMessage(
+        {
+            "id": 21,
+            "text": "MOQ 能降到 300 支吗",
+            "chat": {
+                "id": -100123,
+                "title": "批发群",
+                "type": "supergroup",
+                "members_count": 356,
+            },
+            "from_user": {
+                "id": 200300,
+                "username": "lan_nguyen",
+                "first_name": "阮氏",
+                "last_name": "兰",
+                "is_bot": False,
+            },
+            "outgoing": False,
+            "mentions_self": True,
+            "partner_message_ids": [20, 21],
+        }
+    )
+    ctx = MagicMock()
+    ctx.message = message
+    ctx.chat_id = -100123
+    ctx.params = {
+        **PARAMS,
+        "chatScope": "private+group",
+        "groupWhitelist": "@sea_beauty,-100123",
+        "groupTriggers": "mention,keyword",
+    }
+    ctx.log = MagicMock()
+    ctx.send_message = AsyncMock()
+    ctx.identity = SimpleNamespace(account_id="ops_luna", task_id="ai-private-listen")
+    client = MagicMock()
+    client.post = AsyncMock(return_value=http_response({"data": {"replies": ["可以"]}}))
+
+    with (
+        patch("httpx.AsyncClient") as factory,
+        patch.dict(handler.__globals__, sleep=AsyncMock()),
+    ):
+        factory.return_value.__aenter__.return_value = client
+        assert await handler(ctx) is True
+
+    payload = client.post.await_args.kwargs["json"]
+    assert payload["accountKey"] == "ops_luna"
+    assert payload["taskName"] == "ai-private-listen"
+    assert payload["chatType"] == "group"
+    assert payload["messageIds"] == ["20", "21"]
+    assert payload["trigger"] == "mention"
+    assert payload["sender"]["id"] == "200300"
+    assert payload["sender"]["username"] == "lan_nguyen"
+    assert payload["sender"]["isBot"] is False
+    assert payload["memberCount"] == 356
+    assert payload["mentionsSelf"] is True
+
+    ctx.params = {**PARAMS, "chatScope": "private"}
+    ctx.params["groupWhitelist"] = "-100123"
+    assert await handler(ctx) is False
+    assert client.post.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_plugin_idempotency_storage_skips_duplicate_restart():
+    handler = load_handler()
+    store = {}
+
+    class Storage:
+        async def get(self, key, default=None):
+            return store.get(key, default)
+
+        async def set(self, key, value, ttl=None):
+            store[key] = value
+
+        async def delete(self, key):
+            store.pop(key, None)
+
+    ctx = build_ctx()
+    ctx.storage_for = lambda scope: Storage()
+    ctx.identity = SimpleNamespace(account_id="acc", task_id="task")
+    client = MagicMock()
+    client.post = AsyncMock(return_value=http_response({"data": {"replies": ["你好"]}}))
+
+    with (
+        patch("httpx.AsyncClient") as factory,
+        patch.dict(handler.__globals__, sleep=AsyncMock()),
+    ):
+        factory.return_value.__aenter__.return_value = client
+        assert await handler(ctx) is True
+        assert await handler(ctx) is True
+
+    assert client.post.await_count == 1
+    ctx.send_message.assert_awaited_once_with("你好", parse_mode="disabled")
+
+
+@pytest.mark.asyncio
+async def test_plugin_partial_send_failure_resumes_without_duplicate_chunks():
+    handler = load_handler()
+    store = {}
+
+    class Storage:
+        async def get(self, key, default=None):
+            return store.get(key, default)
+
+        async def set(self, key, value, ttl=None):
+            store[key] = value
+
+        async def delete(self, key):
+            store.pop(key, None)
+
+    ctx = build_ctx()
+    ctx.storage_for = lambda scope: Storage()
+    ctx.identity = SimpleNamespace(account_id="acc", task_id="task")
+    client = MagicMock()
+    client.post = AsyncMock(
+        return_value=http_response({"data": {"replies": ["a" * 2500]}})
+    )
+    calls = 0
+    succeeded: list[str] = []
+
+    async def send_text(text, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("send failed")
+        succeeded.append(f"{text[:1]}{len(text)}")
+
+    ctx.send_message.side_effect = send_text
+    with (
+        patch("httpx.AsyncClient") as factory,
+        patch.dict(handler.__globals__, sleep=AsyncMock()),
+    ):
+        factory.return_value.__aenter__.return_value = client
+        assert await handler(ctx) is False
+        assert await handler(ctx) is True
+
+    assert (
+        client.post.await_count == 2
+    )  # 后端幂等请求仍会命中缓存，但插件按已发送段续发
+    # 第一段成功、第二段失败；重试只补发失败的第二段，不重复第一段。
+    assert succeeded == ["a2000", "a500"]
+    assert [
+        call.args[0][:1] + str(len(call.args[0]))
+        for call in ctx.send_message.await_args_list
+    ] == [
+        "a2000",
+        "a500",
+        "a500",
+    ]

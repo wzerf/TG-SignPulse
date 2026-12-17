@@ -56,6 +56,9 @@ class ChatInput(BaseModel):
 class MessageInput(ChatInput):
     text: constr(min_length=1, max_length=4096)
     reply_to_message_id: int | None = Field(None, ge=1, le=2147483647)
+    client_token: constr(strip_whitespace=True, min_length=1, max_length=200) | None = (
+        None
+    )
 
     @validator("text")
     def nonblank(cls, value):
@@ -87,16 +90,50 @@ async def messages(
     account: str,
     chat_id: str = Query(..., max_length=64),
     before_id: int = Query(0, ge=0, le=2147483647),
+    after_id: int = Query(0, ge=0, le=2147483647),
     limit: int = Query(50, ge=1, le=100),
     force: bool = False,
 ):
     if await request.is_disconnected():
         raise HTTPException(499, "CLIENT_CLOSED_REQUEST")
+    if after_id > 0:
+        return await service.messages(
+            account, chat_id, before_id, limit, force, after_id=after_id
+        )
     return await service.messages(account, chat_id, before_id, limit, force)
 
 
+@router.get("/{account}/updates")
+async def updates(
+    request: Request,
+    account: str,
+    chat_id: str | None = Query(None, max_length=64),
+    after_id: int = Query(0, ge=0, le=2147483647),
+    limit: int = Query(100, ge=1, le=100),
+    kind: Literal["all", "private", "groups", "channels"] = "all",
+):
+    if await request.is_disconnected():
+        raise HTTPException(499, "CLIENT_CLOSED_REQUEST")
+    return await service.updates(account, after_id, limit, chat_id, kind)
+
+
 @router.post("/{account}/messages")
-async def send(account: str, body: MessageInput):
+async def send(
+    request: Request,
+    account: str,
+    body: MessageInput,
+):
+    idempotency_key = (
+        request.headers.get("Idempotency-Key") or body.client_token or ""
+    ).strip()
+    if idempotency_key:
+        return await service.send_message(
+            account,
+            body.chat_id,
+            body.text,
+            body.reply_to_message_id,
+            idempotency_key=idempotency_key,
+        )
     return await service.send_message(
         account, body.chat_id, body.text, body.reply_to_message_id
     )

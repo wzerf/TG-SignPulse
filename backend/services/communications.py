@@ -65,6 +65,37 @@ _MESSAGE_CACHE_MAX_BYTES = 256 * 1024
 _message_pages = TTLCache[dict](maxsize=32, ttl=_MESSAGE_CACHE_TTL)
 _message_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 _message_objects = TTLCache[Any](maxsize=2048, ttl=_MESSAGE_OBJECT_CACHE_TTL)
+# 外发幂等短窗去重：同一账号 + Idempotency-Key 返回首次发送结果，避免网络重试重复发消息。
+_send_idempotency = TTLCache[dict](maxsize=2048, ttl=24 * 60 * 60)
+
+_CHAT_TYPE_ALIASES = {
+    "private": "private",
+    "direct": "private",
+    "bot": "bot",
+    "group": "group",
+    "chat": "group",
+    "supergroup": "supergroup",
+    "channel": "channel",
+    "forum": "forum",
+}
+
+_FORBIDDEN_RPC_CODES = {
+    "CHAT_WRITE_FORBIDDEN",
+    "CHAT_ADMIN_REQUIRED",
+    "CHAT_SEND_MEDIA_FORBIDDEN",
+    "USER_BANNED_IN_CHANNEL",
+    "USER_IS_BLOCKED",
+    "USER_PRIVACY_RESTRICTED",
+    "CHAT_RESTRICTED",
+    "PEER_FLOOD",
+}
+
+
+def normalize_chat_type(value: Any) -> str:
+    """把 Pyrogram/Kurigram 枚举、字符串统一成中心使用的会话类型。"""
+    raw = getattr(value, "value", value)
+    text = str(raw or "").strip().lower().split(".")[-1]
+    return _CHAT_TYPE_ALIASES.get(text, text or "private")
 
 
 @dataclass
@@ -375,14 +406,23 @@ async def _client_for_account(service: Any, account: str):
         from pyrogram.errors import FloodWait, RPCError
 
         if isinstance(exc, FloodWait):
+            retry_after = max(1, int(getattr(exc, "value", 1)))
             raise HTTPException(
                 429,
-                "Telegram 操作频繁，请稍后重试",
-                headers={"Retry-After": str(max(1, int(exc.value)))},
+                {
+                    "code": "FLOOD_WAIT",
+                    "message": "Telegram 操作频繁，请稍后重试",
+                    "retry_after": retry_after,
+                },
+                headers={"Retry-After": str(retry_after)},
             ) from None
         if isinstance(exc, RPCError):
-            code = getattr(exc, "ID", "TELEGRAM_ERROR")
-            raise HTTPException(400, f"Telegram 操作失败：{code}") from None
+            code = str(getattr(exc, "ID", "TELEGRAM_ERROR"))
+            status = 403 if code in _FORBIDDEN_RPC_CODES else 400
+            raise HTTPException(
+                status,
+                {"code": code, "message": f"Telegram 操作失败：{code}"},
+            ) from None
         raise HTTPException(
             502, "Telegram 连接或操作失败，请检查账号授权及代理"
         ) from None
@@ -444,10 +484,76 @@ def timestamp(value: Any) -> str | None:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def message_data(message: Any) -> dict:
-    sender = getattr(message, "from_user", None) or getattr(
-        message, "sender_chat", None
+def _entity_mentions(message: Any) -> tuple[list[str], bool]:
+    """提取消息中 @username / text_mention，并判断是否提到当前登录账号。"""
+    entities = getattr(message, "entities", None) or getattr(
+        message, "caption_entities", None
     )
+    text = str(
+        getattr(message, "text", None) or getattr(message, "caption", None) or ""
+    )
+    usernames: list[str] = []
+    mentioned_ids: set[str] = set()
+    if entities:
+        for entity in entities:
+            if isinstance(entity, dict):
+                entity_type = str(entity.get("type", "")).lower().split(".")[-1]
+                offset = entity.get("offset", 0)
+                length = entity.get("length", 0)
+                entity_text = text[offset : offset + length]
+                user = entity.get("user") or {}
+                entity_user_id = (
+                    user.get("id") if isinstance(user, dict) else None
+                ) or entity.get("user_id")
+            else:
+                raw_entity_type = getattr(entity, "type", "")
+                entity_type = (
+                    str(getattr(raw_entity_type, "value", raw_entity_type))
+                    .lower()
+                    .split(".")[-1]
+                )
+                offset = int(getattr(entity, "offset", 0) or 0)
+                length = int(getattr(entity, "length", 0) or 0)
+                entity_text = text[offset : offset + length]
+                user = getattr(entity, "user", None)
+                entity_user_id = (
+                    getattr(user, "id", None)
+                    if user
+                    else getattr(entity, "user_id", None)
+                )
+            if entity_type == "mention" and entity_text.startswith("@"):
+                usernames.append(entity_text[1:].strip().lstrip("@"))
+            elif entity_type == "text_mention":
+                username = getattr(user, "username", None) if user else None
+                if username:
+                    usernames.append(str(username))
+                elif entity_user_id is not None:
+                    mentioned_ids.add(str(entity_user_id))
+    usernames = [name for name in usernames if name]
+    client = getattr(message, "_client", None)
+    me = getattr(client, "me", None) if client is not None else None
+    self_username = str(getattr(me, "username", "") or "").strip().lstrip("@").lower()
+    self_id = getattr(me, "id", None) if me is not None else None
+    mentions_self = bool(
+        (self_username and any(name.lower() == self_username for name in usernames))
+        or (self_id is not None and str(self_id) in mentioned_ids)
+    )
+    return list(dict.fromkeys(usernames)), mentions_self
+
+
+def _media_type(media: Any) -> str | None:
+    if not media:
+        return None
+    value = getattr(media, "value", None)
+    if value:
+        return str(value)
+    return str(media)
+
+
+def message_data(message: Any) -> dict:
+    from_user = getattr(message, "from_user", None)
+    sender_chat = getattr(message, "sender_chat", None)
+    sender = from_user or sender_chat
     sender_name = getattr(sender, "title", None) or " ".join(
         filter(
             None,
@@ -455,17 +561,76 @@ def message_data(message: Any) -> dict:
         )
     )
     media = getattr(message, "media", None)
+    text = str(
+        getattr(message, "text", None) or getattr(message, "caption", None) or ""
+    )
+    entities = getattr(message, "entities", None) or getattr(
+        message, "caption_entities", None
+    )
+    mentions_usernames, mentions_self = _entity_mentions(message)
+    has_link = bool(
+        "http://" in text.lower()
+        or "https://" in text.lower()
+        or "t.me/" in text.lower()
+    )
+    if not has_link and entities:
+        for entity in entities:
+            if isinstance(entity, dict):
+                entity_type = str(entity.get("type", "")).lower()
+            else:
+                raw_entity_type = getattr(entity, "type", "")
+                entity_type = str(
+                    getattr(raw_entity_type, "value", raw_entity_type)
+                ).lower()
+            if entity_type.endswith("url") or entity_type.endswith("text_link"):
+                has_link = True
+                break
+    is_forward = bool(
+        getattr(message, "forward_from", None)
+        or getattr(message, "forward_from_chat", None)
+        or getattr(message, "forward_sender_name", None)
+        or getattr(message, "forward_origin", None)
+    )
+    chat = getattr(message, "chat", None)
+    chat_id = getattr(chat, "id", None)
+    sender_id = getattr(sender, "id", None)
+    sender_username = getattr(sender, "username", None)
+    sender_chat_type = (
+        normalize_chat_type(getattr(sender_chat, "type", None)) if sender_chat else None
+    )
+    if sender_chat is not None and sender_chat is sender:
+        sender_id = getattr(sender_chat, "id", sender_id)
+        sender_chat_type = (
+            "channel"
+            if normalize_chat_type(getattr(sender_chat, "type", "")) == "channel"
+            else sender_chat_type
+        )
     return {
         "id": message.id,
-        "chat_id": str(message.chat.id),
-        "text": str(
-            getattr(message, "text", None) or getattr(message, "caption", None) or ""
-        ),
+        "chat_id": str(chat_id) if chat_id is not None else "",
+        "text": text,
         "date": timestamp(getattr(message, "date", None)),
+        "edited_at": timestamp(getattr(message, "edit_date", None)),
         "outgoing": bool(getattr(message, "outgoing", False)),
         "sender_name": sender_name or "",
+        "sender_id": str(sender_id) if sender_id is not None else None,
+        "sender_username": sender_username,
+        "sender_is_bot": bool(getattr(from_user, "is_bot", False))
+        if from_user
+        else False,
+        "sender_chat_type": sender_chat_type,
+        "chat_type": normalize_chat_type(getattr(chat, "type", ""))
+        if chat
+        else "private",
+        "chat_title": getattr(chat, "title", None),
+        "chat_member_count": getattr(chat, "members_count", None),
         "reply_to_message_id": getattr(message, "reply_to_message_id", None),
-        "media_type": getattr(media, "value", str(media)) if media else None,
+        "is_service": bool(getattr(message, "service", None)),
+        "is_forward": is_forward,
+        "has_link": has_link,
+        "mentions_self": mentions_self,
+        "mentions_usernames": mentions_usernames,
+        "media_type": _media_type(media),
         "has_media": bool(media),
     }
 
@@ -473,7 +638,7 @@ def message_data(message: Any) -> dict:
 def dialog_data(dialog: Any, archived: bool) -> dict:
     chat = dialog.chat
     last = getattr(dialog, "top_message", None)
-    kind = getattr(chat.type, "value", str(chat.type))
+    kind = normalize_chat_type(getattr(chat, "type", ""))
     return {
         "id": str(chat.id),
         "title": getattr(chat, "title", None)
@@ -486,6 +651,8 @@ def dialog_data(dialog: Any, archived: bool) -> dict:
         or str(chat.id),
         "username": getattr(chat, "username", None),
         "type": kind,
+        "is_forum": bool(getattr(chat, "is_forum", False)) or kind == "forum",
+        "member_count": getattr(chat, "members_count", None),
         "unread_count": getattr(dialog, "unread_messages_count", 0),
         "archived": archived,
         "has_avatar": bool(getattr(chat, "photo", None)),
@@ -594,13 +761,18 @@ async def _dialog_page(
 
 
 async def messages(
-    account: str, chat_id: str, before_id: int, limit: int, force: bool = False
+    account: str,
+    chat_id: str,
+    before_id: int,
+    limit: int,
+    force: bool = False,
+    after_id: int = 0,
 ) -> dict:
     _, account = checked_account(account)
     _require_valid_session(account)
     peer = str(peer_id(chat_id))
     identity = get_account_storage_id(account)
-    key = f"{account}\0{identity!r}\0{peer}\0{before_id}\0{limit}"
+    key = f"{account}\0{identity!r}\0{peer}\0{before_id}\0{after_id}\0{limit}"
     lock = _message_locks.get(key)
     if lock is None:
         lock = asyncio.Lock()
@@ -615,7 +787,10 @@ async def messages(
         if cached is not None and not force:
             return cached
         version = _dialog_versions.get(_snapshot_key(account, False), 0)
-        page = await _fetch_message_page(account, peer, before_id, limit)
+        if after_id > 0:
+            page = await _fetch_after_page(account, peer, after_id, limit)
+        else:
+            page = await _fetch_message_page(account, peer, before_id, limit)
         if (
             peer != "777000"
             and get_account_storage_id(account) == identity
@@ -625,6 +800,93 @@ async def messages(
         ):
             _message_pages.set(key, page)
         return page
+
+
+async def _fetch_after_page(
+    account: str, chat_id: str, after_id: int, limit: int
+) -> dict:
+    """返回 id > after_id 的消息，按 message_id 升序分页补齐，避免只取最新一页漏消息。"""
+    from pyrogram.methods.messages.get_chat_history import get_chunk
+
+    collected: list[Any] = []
+    async with account_client(account) as client:
+        peer = await resolve_chat(client, chat_id)
+        cursor = 0
+        seen: set[int] = set()
+        # 最多回溯 50 页（5000 条）防止账号在超大历史会话中无限翻页；超过时仍按最早未读分页返回。
+        for _ in range(50):
+            batch = await get_chunk(client, peer, offset_id=cursor, limit=100)
+            if not batch:
+                break
+            next_cursor = min(message.id for message in batch)
+            if cursor and next_cursor >= cursor:
+                break
+            reached_after = False
+            for message in batch:
+                message_id = int(getattr(message, "id", 0) or 0)
+                if message_id <= after_id:
+                    reached_after = True
+                    continue
+                if message_id in seen or getattr(message, "empty", False):
+                    continue
+                seen.add(message_id)
+                collected.append(message)
+            if reached_after:
+                break
+            cursor = next_cursor
+            if len(batch) < 100:
+                break
+        collected.sort(key=lambda item: int(item.id))
+        page_messages = collected[: limit + 1]
+        has_more = len(page_messages) > limit
+        page_messages = page_messages[:limit]
+        items = []
+        for message in page_messages:
+            if getattr(message, "media", None):
+                object_prefix = f"{account}\0{_account_identity(account)}\0{peer}\0"
+                _message_objects.set(f"{object_prefix}{message.id}", message)
+            items.append(message_data(message))
+    return {
+        "items": items,
+        "has_more": has_more,
+        "next_after_id": max((item["id"] for item in items), default=after_id),
+    }
+
+
+async def updates(
+    account: str,
+    after_id: int,
+    limit: int = 100,
+    chat_id: str | None = None,
+    kind: str = "all",
+) -> dict:
+    """跨会话增量入口：指定 chat_id 时等价于该会话 after_id 增量，否则返回最近活跃会话摘要。"""
+    if chat_id:
+        page = await messages(account, chat_id, 0, limit, after_id=after_id)
+        return {
+            "chat_id": str(chat_id),
+            "items": page["items"],
+            "has_more": page.get("has_more", False),
+            "next_after_id": page.get("next_after_id", after_id),
+        }
+    page = await dialogs(account, "", 0, min(limit, 100), False, kind)
+    items = []
+    for item in page.get("items", []):
+        last_id = item.get("last_message_id")
+        if last_id is None:
+            try:
+                detail = await messages(account, item["id"], 0, 1)
+                item_items = detail.get("items", [])
+                last_id = item_items[-1]["id"] if item_items else 0
+            except Exception:
+                last_id = 0
+        if int(last_id or 0) > after_id:
+            items.append({**item, "last_message_id": int(last_id or 0)})
+    return {
+        "items": items,
+        "has_more": bool(page.get("has_more")),
+        "next_offset": page.get("next_offset", 0),
+    }
 
 
 async def _fetch_message_page(
@@ -668,9 +930,24 @@ async def _fetch_message_page(
     }
 
 
-async def send_message(account: str, chat_id: str, text: str, reply: int | None = None):
+async def send_message(
+    account: str,
+    chat_id: str,
+    text: str,
+    reply: int | None = None,
+    idempotency_key: str | None = None,
+):
     from pyrogram.enums import ParseMode
 
+    cache_key = (
+        f"{account}\0{idempotency_key.strip()}"
+        if idempotency_key and idempotency_key.strip()
+        else None
+    )
+    if cache_key is not None:
+        cached = _send_idempotency.get(cache_key)
+        if cached is not None:
+            return dict(cached)
     async with account_client(account) as client:
         data = message_data(
             await client.send_message(
@@ -682,6 +959,8 @@ async def send_message(account: str, chat_id: str, text: str, reply: int | None 
         )
     invalidate_dialogs(account)
     invalidate_messages(account)
+    if cache_key is not None:
+        _send_idempotency.set(cache_key, dict(data))
     return data
 
 

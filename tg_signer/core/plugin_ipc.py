@@ -46,6 +46,9 @@ def serialize_message_for_worker(msg: Any) -> Optional[Dict[str, Any]]:
             "id": getattr(msg.chat, "id", None),
             "title": getattr(msg.chat, "title", None),
             "type": str(getattr(msg.chat, "type", "")),
+            "username": getattr(msg.chat, "username", None),
+            "members_count": getattr(msg.chat, "members_count", None),
+            "is_forum": bool(getattr(msg.chat, "is_forum", False)),
         }
     elif getattr(msg, "chat_id", None) is not None:
         chat_dict = {"id": msg.chat_id, "title": None, "type": ""}
@@ -149,6 +152,9 @@ def serialize_message_for_worker(msg: Any) -> Optional[Dict[str, Any]]:
         "from_user": user_dict,
         "photo": photo_dict,
         "buttons": buttons,
+        "mentions_self": bool(getattr(msg, "mentions_self", False)),
+        "reply_to_self": bool(getattr(msg, "reply_to_self", False)),
+        "partner_message_ids": list(getattr(msg, "_partner_message_ids", None) or []),
     }
 
 
@@ -158,6 +164,9 @@ class ProxyChat:
         self.id = data.get("id")
         self.title = data.get("title")
         self.type = data.get("type")
+        self.username = data.get("username")
+        self.members_count = data.get("members_count")
+        self.is_forum = bool(data.get("is_forum", False))
 
     def __bool__(self) -> bool:
         return bool(self.id or self.title)
@@ -237,6 +246,9 @@ class ProxyMessage:
             if self._data.get("reply_to_message")
             else None
         )
+        self.mentions_self = bool(self._data.get("mentions_self", False))
+        self.reply_to_self = bool(self._data.get("reply_to_self", False))
+        self._partner_message_ids = list(self._data.get("partner_message_ids") or [])
 
     @property
     def chat_id(self) -> Optional[int]:
