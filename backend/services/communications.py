@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import json
+import logging
+import os
+import tempfile
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from io import BytesIO
-from typing import Any
+from pathlib import Path
+from typing import Any, Optional
 from weakref import WeakValueDictionary
 
 from fastapi import HTTPException
@@ -25,8 +32,15 @@ from backend.utils.tg_session import (
 )
 from tg_signer.compat import is_session_invalid_error
 
+logger = logging.getLogger("backend.communications")
+
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
 _media_upload_semaphore = asyncio.Semaphore(2)
+_CHAT_CLIENT_IDLE_SECONDS = 90
+_MEDIA_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
+_MEDIA_CACHE_CLEANUP_INTERVAL_SECONDS = 60 * 60
+_MESSAGE_OBJECT_CACHE_TTL = 10 * 60
+_last_media_cache_cleanup = 0.0
 
 # Keep only a bounded, short-lived prefix of each Telegram dialog list. A
 # large account must never require a full scan just to render the first page.
@@ -50,6 +64,19 @@ _MESSAGE_CACHE_TTL = 15
 _MESSAGE_CACHE_MAX_BYTES = 256 * 1024
 _message_pages = TTLCache[dict](maxsize=32, ttl=_MESSAGE_CACHE_TTL)
 _message_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+_message_objects = TTLCache[Any](maxsize=2048, ttl=_MESSAGE_OBJECT_CACHE_TTL)
+
+
+@dataclass
+class _ChatClientLease:
+    client: Any
+    service: Any
+    identity: tuple
+    last_used: float
+    idle_task: Optional[asyncio.Task] = None
+
+
+_chat_client_leases: dict[str, _ChatClientLease] = {}
 
 
 def _snapshot_key(account: str, archived: bool) -> str:
@@ -75,6 +102,99 @@ def invalidate_messages(account: str) -> None:
     for key in _message_pages.keys():
         if key.startswith(f"{account}\0"):
             _message_pages.delete(key)
+    for key in _message_objects.keys():
+        if key.startswith(f"{account}\0"):
+            _message_objects.delete(key)
+
+
+def _message_object_key(account: str, peer: str, message_id: int) -> str:
+    return f"{account}\0{_account_identity(account)}\0{peer}\0{message_id}"
+
+
+def _media_cache_dir() -> Path:
+    from backend.core.config import get_settings
+
+    directory = get_settings().resolve_base_dir() / "cache" / "media"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def _media_cache_path(account: str, peer: str, message_id: int) -> Path:
+    # 带上账号不可变存储标识，账号删除重建或重新登录后不会命中旧会话的附件缓存。
+    storage_id = get_account_storage_id(account)
+    digest = hashlib.sha256(
+        f"{account}\0{storage_id}\0{peer}\0{message_id}".encode("utf-8")
+    ).hexdigest()
+    directory = _media_cache_dir() / digest[:2]
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / digest
+
+
+def _cleanup_media_cache_if_due(directory: Path) -> None:
+    global _last_media_cache_cleanup
+    now = time.time()
+    if (
+        _last_media_cache_cleanup
+        and now - _last_media_cache_cleanup < _MEDIA_CACHE_CLEANUP_INTERVAL_SECONDS
+    ):
+        return
+    _last_media_cache_cleanup = now
+    cutoff = now - _MEDIA_CACHE_TTL_SECONDS
+    try:
+        for entry in directory.rglob("*"):
+            try:
+                if entry.is_file() and entry.stat().st_mtime < cutoff:
+                    entry.unlink(missing_ok=True)
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
+def _read_media_cache(account: str, peer: str, message_id: int) -> bytes | None:
+    try:
+        path = _media_cache_path(account, peer, message_id)
+        if not path.is_file():
+            return None
+        stat = path.stat()
+        if stat.st_size > MAX_MEDIA_BYTES:
+            path.unlink(missing_ok=True)
+            return None
+        if time.time() - stat.st_mtime >= _MEDIA_CACHE_TTL_SECONDS:
+            path.unlink(missing_ok=True)
+            return None
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _delete_media_cache(account: str, peer: str, message_id: int) -> None:
+    with contextlib.suppress(OSError):
+        _media_cache_path(account, peer, message_id).unlink(missing_ok=True)
+
+
+def _write_media_cache(account: str, peer: str, message_id: int, data: bytes) -> None:
+    if not data or len(data) > MAX_MEDIA_BYTES:
+        return
+    temp_name: str | None = None
+    try:
+        path = _media_cache_path(account, peer, message_id)
+        _cleanup_media_cache_if_due(path.parent.parent)
+        fd, temp_name = tempfile.mkstemp(
+            prefix=".media_", suffix=".tmp", dir=str(path.parent)
+        )
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        with contextlib.suppress(OSError):
+            os.chmod(temp_name, 0o600)
+        os.replace(temp_name, path)
+        temp_name = None
+    except OSError:
+        pass
+    finally:
+        if temp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(temp_name)
 
 
 def _photo_key(account: str, peer: str) -> str:
@@ -126,9 +246,99 @@ def checked_account(account: str):
     return service, account
 
 
+def _lease_reusable(service: Any, account: str, lease: _ChatClientLease) -> bool:
+    if lease.service is not service:
+        return False
+    if not getattr(lease.client, "is_connected", True):
+        return False
+    try:
+        return lease.identity == _account_identity(account)
+    except Exception:
+        return False
+
+
+async def _close_lease(
+    lease: _ChatClientLease, *, cancel_watchdog: bool = True
+) -> None:
+    if (
+        cancel_watchdog
+        and lease.idle_task is not None
+        and lease.idle_task is not asyncio.current_task()
+    ):
+        lease.idle_task.cancel()
+        lease.idle_task = None
+    try:
+        await lease.client.__aexit__(None, None, None)
+    except Exception:
+        with contextlib.suppress(Exception):
+            if getattr(lease.client, "is_connected", False):
+                await lease.client.disconnect()
+
+
+def _lease_watchdog(account: str, lease: _ChatClientLease) -> None:
+    async def watch() -> None:
+        try:
+            interval = max(5.0, min(15.0, _CHAT_CLIENT_IDLE_SECONDS / 2))
+            while True:
+                await asyncio.sleep(interval)
+                if _chat_client_leases.get(account) is not lease:
+                    return
+                if time.monotonic() - lease.last_used < _CHAT_CLIENT_IDLE_SECONDS:
+                    continue
+                async with get_account_lock(account):
+                    if _chat_client_leases.get(account) is not lease:
+                        return
+                    # 等锁期间可能有新请求刚复用过该连接，需重新确认空闲时间。
+                    if time.monotonic() - lease.last_used < _CHAT_CLIENT_IDLE_SECONDS:
+                        continue
+                    _chat_client_leases.pop(account, None)
+                    await _close_lease(lease, cancel_watchdog=False)
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Chat client idle cleanup failed for %s: %s", account, exc)
+
+    with contextlib.suppress(RuntimeError):
+        lease.idle_task = asyncio.create_task(watch())
+
+
+async def _acquire_chat_lease(service: Any, account: str) -> _ChatClientLease:
+    existing = _chat_client_leases.get(account)
+    if existing is not None:
+        if _lease_reusable(service, account, existing):
+            existing.last_used = time.monotonic()
+            return existing
+        _chat_client_leases.pop(account, None)
+        await _close_lease(existing)
+
+    client, _ = service._build_account_client(account, no_updates=True)
+    await client.__aenter__()
+    try:
+        identity = _account_identity(account)
+    except Exception:
+        identity = ()
+    lease = _ChatClientLease(
+        client=client,
+        service=service,
+        identity=identity,
+        last_used=time.monotonic(),
+    )
+    _chat_client_leases[account] = lease
+    _lease_watchdog(account, lease)
+    return lease
+
+
+async def _discard_chat_lease(account: str) -> None:
+    lease = _chat_client_leases.pop(account, None)
+    if lease is not None:
+        await _close_lease(lease)
+
+
 @asynccontextmanager
 async def _client_for_account(service: Any, account: str):
-    # 与签到、设备及账号修改共用锁和带引用计数的 Client。
+    # 聊天中心请求共享租约内已连接的 Client，避免每次媒体下载都重新握手；
+    # 空闲超时后自动断开，账号锁仍覆盖每次请求，保证与签到等任务串行访问。
     try:
         _require_valid_session(account)
         await service.verify_account_proxy(account)
@@ -139,9 +349,8 @@ async def _client_for_account(service: Any, account: str):
                 # Waiting or canceled requests must not retain an unstarted
                 # client in the shared client cache.
                 try:
-                    client, _ = service._build_account_client(account, no_updates=True)
-                    async with client:
-                        yield client
+                    lease = await _acquire_chat_lease(service, account)
+                    yield lease.client
                 except HTTPException:
                     raise
                 except Exception as exc:
@@ -149,6 +358,7 @@ async def _client_for_account(service: Any, account: str):
                     if code:
                         # Telegram has revoked this authorization. Do not retry or
                         # delete the account/session artifacts automatically.
+                        await _discard_chat_lease(account)
                         set_account_status(
                             account,
                             status="invalid",
@@ -428,6 +638,7 @@ async def _fetch_message_page(
     async with account_client(account) as client:
         peer = await resolve_chat(client, chat_id)
         cursor = before_id
+        object_prefix: str | None = None
         while len(items) <= limit:
             batch_limit = min(100, limit + 1 - len(items))
             batch = await get_chunk(client, peer, offset_id=cursor, limit=batch_limit)
@@ -436,11 +647,16 @@ async def _fetch_message_page(
             next_cursor = min(message.id for message in batch)
             if cursor and next_cursor >= cursor:
                 break
-            items.extend(
-                message_data(message)
-                for message in batch
-                if not getattr(message, "empty", False)
-            )
+            for message in batch:
+                if getattr(message, "empty", False):
+                    continue
+                if getattr(message, "media", None):
+                    if object_prefix is None:
+                        object_prefix = (
+                            f"{account}\0{_account_identity(account)}\0{peer}\0"
+                        )
+                    _message_objects.set(f"{object_prefix}{message.id}", message)
+                items.append(message_data(message))
             if len(batch) < batch_limit:
                 break
             cursor = next_cursor
@@ -491,6 +707,7 @@ async def delete_message(account: str, chat_id: str, message_id: int):
         await client.delete_messages(
             await resolve_chat(client, chat_id), message_id, revoke=True
         )
+    _delete_media_cache(account, str(peer_id(chat_id)), message_id)
     invalidate_dialogs(account)
     invalidate_messages(account)
     return {"ok": True}
@@ -540,10 +757,21 @@ async def send_media(
 
 
 async def download_media(account: str, chat_id: str, message_id: int) -> bytes:
+    _, account = checked_account(account)
+    _require_valid_session(account)
+    peer = str(peer_id(chat_id))
+    cached = _read_media_cache(account, peer, message_id)
+    if cached is not None:
+        return cached
+
     async with account_client(account) as client:
-        message = await client.get_messages(
-            await resolve_chat(client, chat_id), message_id
-        )
+        resolved_peer = await resolve_chat(client, chat_id)
+        cache_key = _message_object_key(account, peer, message_id)
+        message = _message_objects.get(cache_key)
+        if message is None or getattr(message, "empty", False):
+            message = await client.get_messages(resolved_peer, message_id)
+            if message is not None and getattr(message, "media", None):
+                _message_objects.set(cache_key, message)
         if not message or not getattr(message, "media", None):
             raise HTTPException(404, "消息附件不存在")
         media = next(
@@ -573,7 +801,9 @@ async def download_media(account: str, chat_id: str, message_id: int) -> bytes:
             data.extend(chunk)
             if len(data) > MAX_MEDIA_BYTES:
                 raise HTTPException(413, "附件超过 20 MiB 下载限制")
-        return bytes(data)
+        result = bytes(data)
+        _write_media_cache(account, peer, message_id, result)
+        return result
 
 
 async def dialog_action(account: str, chat_id: str, action: str):
